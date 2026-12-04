@@ -1,0 +1,27 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "editor-page",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8765",
+        "-d",
+        "Extension/Resources"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "docs-preview",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "Tools/docs-preview/server.py",
+        ".",
+        "8766"
+      ],
+      "port": 8766
+    }
+  ]
+}

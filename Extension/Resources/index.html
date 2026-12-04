@@ -1,0 +1,2056 @@
+<!doctype html>
+<html data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Universal Plug-In</title>
+<link rel="stylesheet" href="codemirror.css">
+<link rel="stylesheet" href="dialog.css">
+<script>
+  // A script error anywhere on the page goes to the unified log (category ui): inside a host
+  // nothing else shows it.
+  window.addEventListener('error', function (e) {
+    try { window.webkit.messageHandlers.bridge.postMessage({ type: 'uiTrace', text: 'page error: ' + e.message + ' (' + String(e.filename || '').split('/').pop() + ':' + e.lineno + ')' }); } catch (_) {}
+  });
+</script>
+<script src="theme.js"></script>
+<style>
+  /* The colour tokens (Night and Light) live in theme.js, shared with the patch's UI. */
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--ground); color: var(--ink);
+    font: 12.5px/1.45 var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--sel-focused); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  button { font: inherit; }
+  svg.i { display: block; flex: none; }
+  #root { display: flex; flex-direction: column; height: 100%; position: relative; }
+  #left { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; position: relative; }
+
+  /* ---- the patch's UI: an iframe on the ground, sized to its content or dragged ---- */
+  /* never display:none — the iframe measures its content, which needs layout; "no UI" is height 0 */
+  #uipanel { flex: none; height: var(--ui-h, 0px); background: var(--ground); overflow: hidden; position: relative; transition: height 160ms cubic-bezier(0.16, 1, 0.3, 1); }
+  body.dragging #uipanel, body.collapsed #uipanel { transition: none; }   /* a drag follows the pointer exactly */
+  /* the + in its corner (ui-host.js): add or take away panels; faint until the pointer is over the UI, never hidden */
+  #uiplus {
+    position: absolute; right: 10px; bottom: 8px; z-index: 2; width: 26px; height: 26px; padding: 0; box-sizing: border-box;
+    display: grid; place-items: center; border-radius: 13px; cursor: pointer;
+    color: var(--ink-3); background: var(--panel); border: 1px solid var(--line-2);
+    opacity: 0.75; transition: opacity 160ms, color 120ms, border-color 120ms;   /* 3:1 at rest, both themes */
+  }
+  #uipanel:hover #uiplus { opacity: 1; }
+  #uiplus:hover, #uiplus.open, #uiplus:focus-visible { opacity: 1; color: var(--ink); border-color: var(--ink-3); box-shadow: var(--shadow-pop); }
+  #uipanel iframe { display: block; width: 100%; height: 100%; border: 0; background: var(--ground); }
+  /* Panels cut off below: a fade along the bottom edge and a quiet "more below" that scrolls. */
+  #uimore {
+    display: none; position: absolute; left: 0; right: 0; bottom: 0; z-index: 1; height: 30px; padding: 0 0 6px; box-sizing: border-box;
+    align-items: flex-end; justify-content: center; border: 0; cursor: pointer; color: var(--ink-3); font: 500 11px var(--font);
+    background: linear-gradient(to bottom, transparent, var(--ground) 80%);
+  }
+  #uimore.show { display: flex; }
+  #uimore:hover { color: var(--ink); }
+  body.collapsed #uimore { display: none; }
+  body.dragging iframe { pointer-events: none; }   /* a bar is being dragged: the UI must not take the mouse */
+
+  /* the fallback knob strip (knobs.js: a library without addKnobStrip) */
+  #params {
+    display: flex; flex-wrap: wrap; gap: 6px 8px; margin: 12px 12px 0; padding: 10px 12px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    -webkit-user-select: none; user-select: none;
+  }
+  #params:empty, #params.hide { display: none; }
+  .knob { width: 64px; text-align: center; position: relative; }
+  .kslot { position: absolute; top: 14px; left: 1px; font: 9px var(--mono); color: var(--ink-3); pointer-events: none; }
+  .kname { font: 500 11px var(--font); color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kdial { width: 44px; height: 44px; display: block; margin: 1px auto 2px; cursor: ns-resize; touch-action: none; }
+  .ktrack { fill: none; stroke: var(--knob-track); stroke-width: 3.5; stroke-linecap: round; }
+  .karc { fill: none; stroke: var(--accent); stroke-width: 3.5; stroke-linecap: round; }
+  .kneedle { stroke: var(--ink); stroke-width: 2; stroke-linecap: round; }
+  .kvalue { font: 11px var(--mono); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  .knob.active .kvalue { color: var(--accent-text); }
+
+  /* ---- the code sheet: laid over the patch's UI; its bar, then the showing tab ---- */
+  #sheet {
+    flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; position: relative;
+    background: var(--panel); border-top: 1px solid var(--line);
+    border-radius: 14px 14px 0 0; box-shadow: var(--shadow-up);
+    transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  #sheet.away { transform: translateY(100%); }   /* sliding off the bottom edge, or back up from it */
+  #left { overflow: hidden; }
+  /* the grab handle: drag to give the UI more or less room, double-click to fit it */
+  #uisplit {
+    position: absolute; top: 0; left: 50%; width: 64px; height: 14px; margin-left: -32px;
+    cursor: row-resize; display: none; z-index: 2;
+  }
+  #uisplit::after { content: ""; position: absolute; left: 14px; right: 14px; top: 5px; height: 4px; border-radius: 2px; background: var(--line-2); transition: background 120ms; }
+  #uisplit:hover::after, #uisplit:focus-visible::after { background: var(--ink-3); }
+  #uisplit:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 7px; }
+  #uipanel.show ~ #sheet #uisplit { display: block; }
+
+  #bar {
+    display: flex; align-items: center; gap: 8px; padding: 14px 10px 9px 12px; flex: none;
+    border-bottom: 1px solid var(--line); min-width: 0;
+    -webkit-user-select: none; user-select: none;
+  }
+  .group { display: none; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+  #root.tab-patch #patchhead, #root.tab-lib #libhead, #root.tab-chat #chathead { display: flex; }
+  .spacer { flex: 1; }
+  .vsep { width: 1px; height: 18px; background: var(--line); flex: none; margin: 0 2px; }
+
+  /* patch · library · help: a segmented control; each code tab carries its file's dot */
+  #tabs { display: inline-flex; background: var(--raised); border-radius: 10px; padding: 3px; gap: 2px; flex: none; }
+  .tab {
+    border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
+    font: 500 12.5px var(--font); padding: 4px 11px; border-radius: 7px;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    transition: color 120ms, background 120ms;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab.on { background: var(--raised-on); color: var(--ink); box-shadow: var(--seg-shadow); }
+  .tab .spark { color: inherit; }
+  #tabchat .dot { display: none; }
+  #tabchat.busy .dot, #tabchat.error .dot { display: block; }
+  #tabchat.busy .spark, #tabchat.error .spark { display: none; }
+
+  /* the file menus: the patch (a linked file, or an example) / the library in use */
+  select.file {
+    -webkit-appearance: none; appearance: none; cursor: pointer;
+    background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5l3 3 3-3' fill='none' stroke='%23868d99' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 7px center;
+    color: var(--ink); border: 1px solid transparent; border-radius: 7px;
+    font: 600 13px var(--font); padding: 4px 24px 4px 8px; max-width: 440px; min-width: 72px; flex: 0 1 auto;
+    text-overflow: ellipsis;
+  }
+  select.file:hover { background-color: var(--raised); }
+  /* the patch and library menus: a button (the file's name) and #filemenu */
+  button.file {
+    display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 440px; flex: 0 1 auto; cursor: pointer;
+    background: transparent; color: var(--ink); border: 1px solid transparent; border-radius: 7px;
+    font: 600 13px var(--font); padding: 4px 8px; white-space: nowrap;
+  }
+  button.file:hover, button.file.open { background: var(--raised); }
+  button.file .ftext { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  button.file .chev { flex: none; color: var(--ink-3); }
+  button.file:not(.linked) .ftext { color: var(--ink-2); font-weight: 500; }
+  button.file.titled .ftext { color: var(--ink); font-weight: 600; }   /* not in a file, but named by its first line */
+  button.file.untitled .ftext { color: var(--ink-2); font-weight: 500; }   /* not in a file, and no first line to name it */
+  button.file .ftag { display: none; flex: 0 1000 auto; min-width: 0; overflow: hidden; white-space: nowrap; font: 500 11px var(--font); color: var(--ink-3); }   /* gives way before the name */
+  button.file.titled .ftag, #root.lib-frozen #libfile .ftag { display: inline; }
+  select.file:not(.linked) { color: var(--ink-2); font-weight: 500; }
+  input.newname, .modal input[type=password] {
+    background: var(--well); color: var(--ink); border: 1px solid var(--field-edge);
+    border-radius: 7px; font: 12.5px var(--font); padding: 4px 8px; min-width: 0;
+  }
+  input.newname { display: none; width: 200px; }
+  input.newname:focus, .modal input:focus { outline: none; border-color: var(--accent); }
+
+  .btn {
+    height: 28px; box-sizing: border-box; padding: 0 12px; flex: none; cursor: pointer;
+    font: 500 12.5px var(--font); color: var(--ink);
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: 8px;
+    transition: border-color 120ms, background 120ms;
+  }
+  .btn:hover { border-color: var(--ink-3); }
+  .btn:active { background: var(--raised); }
+  .btn.primary { background: var(--button-bg); color: var(--button-ink); border-color: transparent; font-weight: 600; }
+  .btn.primary:hover { border-color: var(--ink-3); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
+  .btn.ghost:hover { background: var(--raised); color: var(--ink); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.ghost:disabled:hover { background: transparent; color: var(--ink-2); }
+  .btn.icon { width: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: transparent; border-color: transparent; color: var(--ink-3); }
+  .btn.icon:hover { background: var(--raised); color: var(--ink); }
+  .btn.icon.on { color: var(--ink); background: var(--raised); }
+
+  /* The status chip, one per file: is the code in its editor the code that's loaded? A
+     word or two in the state's colour; a click opens its menu (#statmenu) with the details
+     and the actions about the engine's state (Restart, Restart with default knobs). Its tab carries the same
+     dot, so both files show while one editor is up. */
+  .stat {
+    display: inline-flex; align-items: center; gap: 6px; flex: none; height: 26px; box-sizing: border-box;
+    padding: 0 7px 0 9px; border: 0; border-radius: 13px; cursor: pointer; white-space: nowrap; overflow: hidden;
+    font: 500 12px var(--font); color: var(--ink-3); background: var(--raised);
+    transition: box-shadow 120ms, background 120ms;
+  }
+  .stat:hover, .stat.open { box-shadow: inset 0 0 0 1px var(--line-2); }
+  .stat .ptext, .stat .pshort { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .stat .pshort { display: none; }   /* the short form, for a narrow bar (shortStatus) */
+  .stat .chev { flex: none; opacity: 0.75; }
+  .stat:empty, .stat.blank { visibility: hidden; }
+  .stat.ok { color: var(--ok); background: var(--ok-tint); }
+  .stat.dirty, .stat.busy { color: var(--warn); background: var(--warn-tint); }
+  .stat.error { color: var(--err); background: var(--err-tint); }
+  /* A dot's shape says the state as well as its colour (a red/green pair alone fails a
+     colour-blind eye, and on a hidden tab or the collapsed handle the dot is all there is):
+     running = a filled dot, edited/busy = a ring, error = a diamond. */
+  .dot { width: 7px; height: 7px; box-sizing: border-box; border-radius: 50%; background: var(--ink-3); flex: none; transition: background 120ms linear; }
+  .ok > .dot { background: var(--ok); }
+  .dirty > .dot, .busy > .dot { background: transparent; border: 1.75px solid var(--warn); }
+  .error > .dot { background: var(--err); border-radius: 1.5px; transform: rotate(45deg) scale(0.92); }
+  .busy > .dot { animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+
+  /* Shown when the page doesn't have keyboard focus (the host has the keys). */
+  #kbd { display: none; align-items: center; gap: 5px; color: var(--warn); flex: none; white-space: nowrap; font-size: 12px; }
+  body.nofocus #kbd { display: inline-flex; }
+
+  .pane { min-height: 0; position: relative; overflow: hidden; flex: 0 0 0px; }
+  #libcopy, #root.lib-frozen #libsavesplit { display: none; }
+  /* Save ▾: the primary button, and its menu of the other ways to save (the restarts) */
+  .split { display: inline-flex; flex: none; gap: 1px; }
+  .split > .btn.primary:first-child { border-radius: 8px 0 0 8px; padding-right: 10px; }
+  .split > .btn.more { width: 22px; padding: 0; border-radius: 0 8px 8px 0; display: inline-flex; align-items: center; justify-content: center; }
+  .split > .btn.more.open { opacity: 0.85; }
+  #root.lib-frozen #libcopy { display: inline-flex; align-items: center; }
+  #root.tab-patch #editor, #root.tab-lib #libeditor { flex: 1 1 0; }
+
+  /* ---- collapsed: the sheet goes, the patch's UI takes the window, a handle brings it back ---- */
+  body.collapsed #sheet { display: none; }
+  body.collapsed #uipanel { flex: 1 1 0; height: auto; }
+  body.collapsed #left { padding-bottom: 30px; }
+  #expand {
+    display: none; position: absolute; left: 50%; bottom: 0; transform: translateX(-50%);
+    align-items: center; gap: 7px; height: 26px; padding: 0 14px 0 12px; cursor: pointer;
+    background: var(--panel); color: var(--ink-2); border: 1px solid var(--line); border-bottom: 0;
+    border-radius: 10px 10px 0 0; font: 500 12px var(--font); box-shadow: var(--shadow-up);
+  }
+  #expand:hover { color: var(--ink); }
+  body.collapsed #expand { display: inline-flex; animation: rise 180ms cubic-bezier(0.16, 1, 0.3, 1) 60ms both; }
+  @keyframes rise { from { transform: translate(-50%, 100%); } to { transform: translate(-50%, 0); } }
+  #emptyui { display: none; flex: 1 1 0; align-items: center; justify-content: center; flex-direction: column; gap: 6px; color: var(--ink-3); text-align: center; padding: 24px; }
+  #emptyui b { color: var(--ink-2); font-weight: 600; }
+  body.collapsed #uipanel:not(.show) { flex: 0 0 0px; }
+  body.collapsed #uipanel:not(.show) ~ #emptyui { display: flex; }
+  body.collapsed #params:not(:empty):not(.hide) ~ #emptyui { display: none; }
+
+  /* ---- the help tab (Claude): settings, the transcript, the composer ---- */
+  #chat { display: flex; flex: 0 0 0px; overflow: hidden; min-height: 0; flex-direction: column; }
+  #root.tab-chat #chat { flex: 1 1 0; }
+  #chathead .hint { color: var(--ink-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  #transcript { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 16px 18px 8px; font-size: 13px; line-height: 1.55; }
+  #chat.fresh #transcript { display: none; }   /* empty: the intro takes its room */
+  /* what the tab offers before the first message (and to someone without an API key) */
+  /* The help tab before the first message: how a patch works and where the docs are, beside
+     Claude (two columns when there's room) — help doesn't need an API key. */
+  #chatintro { display: none; flex: none; padding: 20px 18px 4px; color: var(--ink-2); font-size: 13px; line-height: 1.55; gap: 14px 28px; }
+  #chat.fresh #chatintro { display: flex; flex-wrap: wrap; align-content: flex-start; flex: 1 1 0; min-height: 0; overflow-y: auto; box-sizing: border-box; }
+  #chatintro .half { flex: 1 1 300px; max-width: 60ch; min-width: 0; }
+  @media (max-width: 760px), (max-height: 719px) {   /* stacked or short: Claude (and Add a key…) first, tighter */
+    #chatintro .half.claude { order: -1; }
+    #chatintro { padding-top: 14px; gap: 10px 28px; }
+    #chatintro p, #chatintro .tries, #chatintro .links, #chatintro .primer { margin-bottom: 10px; }
+  }
+  #chatintro h2 { margin: 0 0 6px; font: 600 14px var(--font); color: var(--ink); }
+  #chatintro p { margin: 0 0 12px; }
+  #chatintro .primer { margin: 0 0 12px; padding: 0 0 0 16px; }
+  #chatintro .primer li { margin: 0 0 4px; }
+  #chatintro code { font: 12px var(--mono); color: var(--ink); background: var(--well); border-radius: 4px; padding: 1px 4px; }
+  #chatintro .tries, #chatintro .links { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+  #chatintro .try { font: 12.5px var(--font); color: var(--ink); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; cursor: pointer; text-align: left; }
+  #chatintro .try:hover, #chatintro .try:focus-visible { border-color: var(--line-2); background: var(--raised-on); outline: none; }
+  #chatintro .links .try { background: transparent; border-color: var(--line-2); color: var(--ink-2); }   /* places to go, not prompts */
+  #chatintro .links .try:hover, #chatintro .links .try:focus-visible { color: var(--ink); background: var(--raised); }
+  #chatintro .needkey { display: none; margin: 0 0 16px; }
+  #chat.nokey #chatintro .needkey { display: block; }
+  .msg { margin: 0 0 14px; max-width: 72ch; }
+  .msg.user { margin-left: auto; width: fit-content; max-width: 75%; background: var(--raised); border: 1px solid var(--line); border-radius: 14px; padding: 8px 13px; white-space: pre-wrap; }
+  .msg.assistant .md { white-space: normal; }
+  .md p { margin: 0 0 8px; }
+  .md h1, .md h2, .md h3 { font-size: 13.5px; font-weight: 600; margin: 14px 0 4px; color: var(--ink); }
+  .md ul, .md ol { margin: 0 0 8px; padding-left: 20px; }
+  .md li { margin: 2px 0; }
+  .md code { background: var(--well); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font: 12px var(--mono); }
+  .md pre { background: var(--well); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; overflow-x: auto; margin: 0 0 8px; }
+  .md pre code { background: none; border: 0; padding: 0; font: 12px/1.5 var(--mono); white-space: pre; }
+  .md a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 2px; }
+  .think { color: var(--ink-3); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; margin: 0 0 10px; white-space: pre-wrap; font-size: 12.5px; }
+  .think summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
+  .think summary::-webkit-details-marker { display: none; }
+  .think summary::before { content: ""; width: 10px; height: 10px; flex: none; background: currentColor; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M3.5 2l3 3-3 3' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat; transition: transform 120ms; }
+  .think[open] summary::before { transform: rotate(90deg); }
+  .think .body { margin: 4px 0 2px; }
+  .think.empty summary { cursor: default; }
+  .think.empty summary::before { display: none; }
+  .think.empty .body { display: none; }
+  .phase { color: var(--ink-3); font-size: 12px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  .phase::after { content: ""; width: 6px; height: 6px; border-radius: 3px; background: var(--warn); animation: pulse 1s ease-in-out infinite; }
+  .card { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 10px; background: var(--well); overflow: hidden; }
+  .card .title { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer; -webkit-user-select: none; user-select: none; }
+  .card .title .glyph { color: var(--ink-3); display: inline-flex; }
+  .card .title .adds { color: var(--ok); font: 11.5px var(--mono); }
+  .card .title .dels { color: var(--err); font: 11.5px var(--mono); }
+  .card .status { padding: 0 10px 7px; color: var(--ink-3); white-space: pre-wrap; font-size: 12px; }
+  .card .status.ok { color: var(--ok); }
+  .card .status.err { color: var(--err); }
+  .card .tail { margin: 0; padding: 0 10px 6px; color: var(--ink-3); font: 11px/1.4 var(--mono); white-space: pre; overflow: hidden; }
+  .card .tail:empty { display: none; }
+  .card .body { display: none; border-top: 1px solid var(--line); }
+  .card.open .body { display: block; }
+  .card .diff { font: 11.5px/1.5 var(--mono); white-space: pre; overflow-x: auto; max-height: 320px; overflow-y: auto; padding: 6px 0; }
+  .diff .l { padding: 0 10px; }
+  .diff .l.a { background: var(--ok-tint); color: var(--ok); }
+  .diff .l.d { background: var(--err-tint); color: var(--err); }
+  .diff .l.c { color: var(--ink-3); }
+  .diff .l.gap { color: var(--ink-3); text-align: center; }
+  .card .actions { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--line); }
+  .card .actions .btn { height: 24px; padding: 0 10px; font-size: 12px; }
+  .card .body .text { padding: 6px 10px; white-space: pre-wrap; color: var(--ink-3); font: 11.5px/1.5 var(--mono); max-height: 240px; overflow: auto; }
+  .usage { color: var(--ink-3); font-size: 11.5px; margin: -6px 0 14px; }
+  .usage.strip { margin-top: 0; }
+  .errcard { color: var(--err); background: var(--err-tint); border: 1px solid var(--err); border-radius: 10px; padding: 7px 11px; margin: 0 0 14px; white-space: pre-wrap; }
+  .stopped { color: var(--ink-3); font-size: 11.5px; }
+  .cursor::after { content: ""; display: inline-block; width: 7px; height: 13px; margin-left: 2px; vertical-align: -2px; background: var(--ink-3); animation: pulse 1s steps(2) infinite; }
+  .md pre, .diff { color: var(--ink); }
+  .composer { margin: 4px 12px 12px; border: 1px solid var(--field-edge); border-radius: 14px; background: var(--well); padding: 9px 10px 7px 12px; transition: border-color 120ms; }
+  .composer:focus-within { border-color: var(--ink-3); }
+  #chatinput {
+    display: block; width: 100%; box-sizing: border-box; resize: none; min-height: 38px; max-height: 160px;
+    background: transparent; color: var(--ink); border: 0; padding: 0; outline: none;
+    font: 13px/1.45 var(--font);
+  }
+  #chatinput::placeholder { color: var(--ink-3); }
+  .crow { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
+  .crow select.file { font: 500 12px var(--font); color: var(--ink-2); padding: 3px 22px 3px 6px; min-width: 0; }
+  #chatsend, #chatstop { width: 30px; height: 30px; padding: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; }
+  #chatsend { background: var(--button-bg); color: var(--button-ink); border-color: transparent; }
+  #chatstop { color: var(--err); display: none; }
+  body.chat-busy #chatstop { display: inline-flex; }
+  body.chat-busy #chatsend { display: none; }
+  body.chat-busy .btn:not(#chatstop):not(.icon), body.chat-busy select.file, body.chat-busy button.file { opacity: 0.5; pointer-events: none; }
+  /* App/inkandswitch.png, inline: WebKit applies a mask only from a same-origin image, and a
+     file:// page has none, so url(inkandswitch.png) shows nothing inside a host */
+  #about { --islogo: url(data:image/png;base64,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); }
+
+  /* ---- pop-ups: saved versions of a file (history/), a status chip's menu ---- */
+  #versions, #statmenu, #panelmenu, #filemenu, #savemenu {
+    position: absolute; z-index: 6; display: none;
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; box-shadow: var(--shadow-pop);
+  }
+  #versions { padding: 4px 0; max-height: 260px; overflow-y: auto; font-size: 12.5px; min-width: 240px; }
+  #versions.show, #statmenu.show, #panelmenu.show, #filemenu.show, #savemenu.show { display: block; }
+  #versions .vitem { padding: 4px 12px; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #versions .vitem:hover { background: var(--raised); }
+  #versions .vnote { padding: 4px 12px; color: var(--ink-3); }
+  #statmenu, #panelmenu, #savemenu { width: 300px; max-width: calc(100% - 16px); box-sizing: border-box; padding: 6px; font-size: 12.5px; }
+  #panelmenu { width: 270px; z-index: 7; }
+  #filemenu:focus, #panelmenu:focus { outline: none; }
+  #filemenu { width: 300px; max-width: calc(100% - 16px); overflow-y: auto; box-sizing: border-box; padding: 6px; font-size: 12.5px; z-index: 7; }
+  /* a list longer than the room: a fade along the bottom edge says there is more */
+  #filemenu.more::after { content: ''; position: sticky; display: block; bottom: -6px; height: 28px; margin: -28px -6px -6px; pointer-events: none;
+    background: linear-gradient(to bottom, transparent, var(--panel)); border-radius: 0 0 10px 10px; }
+  #filemenu .mh2 { padding: 8px 8px 3px; color: var(--ink-3); font: 600 11px var(--font); letter-spacing: 0.02em; }
+  #filemenu .mnote { padding: 3px 8px 6px; color: var(--ink-3); font-size: 12px; }
+  #filemenu .mi.new { color: var(--ink); }
+  /* New: synth / sound / effect, one line of chips and a line saying what the pointed-at one is */
+  .mnew { padding: 6px 4px 4px; }
+  .mnew .nrow { display: flex; align-items: center; gap: 5px; }
+  .mnew .nl { display: inline-flex; align-items: center; gap: 5px; padding: 0 4px; color: var(--ink); font-weight: 600; white-space: nowrap; }
+  .mnew .nl svg { color: var(--ink-2); }
+  #filemenu .mnew .mi.kind { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 7px 4px 6px;
+    border: 1px solid var(--line-2); border-radius: 8px; text-align: center; color: var(--ink); }
+  #filemenu .mnew .mi.kind svg { margin: 0; color: var(--ink-2); }
+  #filemenu .mnew .mi.kind:hover, #filemenu .mnew .mi.kind:focus-visible { border-color: var(--ink-3); background: var(--raised); }
+  #filemenu .mnew .mi.kind:hover svg, #filemenu .mnew .mi.kind:focus-visible svg { color: var(--ink); }
+  #filemenu .mnew .mi.kind[disabled] { border-style: dashed; opacity: 0.55; }
+  #filemenu .mnew .mi.kind[disabled] svg { color: var(--ink-3); }
+  .mnew .nd { padding: 6px 4px 0; color: var(--ink-3); font-size: 12px; min-height: 2.9em; }
+  #filemenu .mi.new svg { color: var(--ink-2); }
+  #filemenu .mi .ck { color: var(--ink); font-weight: 700; }
+  /* another library's examples: a row that opens in place, its examples indented under it */
+  #filemenu .mi.group svg { transition: transform 120ms ease-out; }
+  #filemenu .mi.group.open svg { transform: rotate(90deg); }
+  #filemenu .mi.inset { padding-left: 22px; }
+  #filemenu .mi.unfit .t { color: var(--ink-2); }   /* an example this version of the plug-in can't feed */
+  #filemenu .mi.unfit svg { color: var(--ink-3); }
+  #filemenu .mi .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .mrow { position: relative; }
+  .mrow .mi { padding-right: 30px; }
+  .mx { position: absolute; right: 4px; top: 50%; margin-top: -11px; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 7px;
+        display: grid; place-items: center; background: transparent; color: var(--ink-3); cursor: pointer; opacity: 0; }
+  .mrow:hover .mx, .mx:focus-visible { opacity: 1; }
+  .mx:hover { color: var(--err); background: var(--err-tint); }
+  .mconfirm { padding: 7px 8px; border-radius: 7px; background: var(--err-tint); color: var(--ink); font-size: 12.5px; }
+  .mconfirm .sub { color: var(--ink-3); font-size: 12px; margin: 2px 0 7px; }
+  .mconfirm .row { display: flex; gap: 6px; }
+  .mconfirm .btn { height: 24px; padding: 0 10px; font-size: 12px; }
+  .btn.danger { background: var(--err); color: #fff; border-color: transparent; }
+  #panelmenu .mt { padding: 5px 8px 6px; color: var(--ink-3); font-size: 12px; }
+  #panelmenu .ck { color: var(--ink); font-weight: 700; }
+  .mi[disabled] { cursor: default; }
+  .mi[disabled] > span:not(.d) { color: var(--ink-3); }
+  .mi[disabled]:hover { background: transparent; }
+  #statmenu .mh { padding: 6px 8px 8px; }
+  #statmenu .st { display: flex; align-items: center; gap: 7px; font-weight: 600; color: var(--ink-2); }
+  #statmenu .st.ok { color: var(--ok); } #statmenu .st.dirty, #statmenu .st.busy { color: var(--warn); } #statmenu .st.error { color: var(--err); }
+  #statmenu .det { color: var(--ink-3); font-size: 12px; margin: 3px 0 0 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #statmenu .msg { font: 12px/1.45 var(--mono); color: var(--ink-2); margin: 6px 0 0 14px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; -webkit-user-select: text; user-select: text; }
+  #savemenu { z-index: 7; }
+  #statmenu hr, #filemenu hr, #panelmenu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+  .mi {
+    display: grid; grid-template-columns: 20px 1fr auto; column-gap: 6px; align-items: start; width: 100%; box-sizing: border-box;
+    text-align: left; padding: 6px 8px; border: 0; background: transparent; border-radius: 7px; cursor: pointer; color: var(--ink); font: inherit;
+  }
+  .mi:hover, .mi:focus-visible { background: var(--raised); outline: none; }
+  .mi svg { margin-top: 1px; color: var(--ink-2); }
+  .mi .d { grid-column: 2 / 4; color: var(--ink-3); font-size: 12px; }
+  .mi kbd { font: 12px var(--font); color: var(--ink-3); }
+
+  /* ---- autocomplete (complete.js): the list under the cursor, with the picked one's docs;
+     the signature over a call's open bracket ---- */
+  #cmpl, #cmhint { position: fixed; z-index: 30; display: none; background: var(--panel); border: 1px solid var(--line-2);
+    box-shadow: var(--shadow-pop); color: var(--ink); font: 12.5px/1.4 var(--font); }
+  #cmpl.show, #cmhint.show { display: block; }
+  #cmpl { width: 440px; max-width: calc(100vw - 12px); border-radius: 10px; overflow: hidden; }
+  #cmpl .cl { max-height: 216px; overflow-y: auto; padding: 4px; }
+  #cmpl .ci { display: flex; align-items: center; gap: 8px; height: 24px; padding: 0 6px; border-radius: 7px; cursor: default; white-space: nowrap; }
+  #cmpl .ci.sel { background: var(--sel); }
+  #cmpl .k { flex: none; width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; font: 600 10.5px/1 var(--mono);
+    color: var(--ink-2); background: var(--raised); }
+  #cmpl .k-class { color: var(--c-type); } #cmpl .k-fn, #cmpl .k-method { color: var(--c-def); } #cmpl .k-word { color: var(--ink-3); background: transparent; }
+  #cmpl .n { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 12px; }
+  #cmpl .n b { color: var(--accent-text); font-weight: 600; }
+  #cmpl .p { color: var(--ink-3); }
+  #cmpl .o { flex: none; color: var(--ink-3); font-size: 11.5px; }
+  #cmpl .cdoc { border-top: 1px solid var(--line); padding: 7px 10px 8px; background: var(--well); max-height: 150px; overflow-y: auto; }
+  #cmpl .cdoc:empty { display: none; }
+  #cmpl .sig, #cmhint { font-family: var(--mono); font-size: 12px; }
+  #cmpl .sig { color: var(--ink); overflow-wrap: anywhere; }
+  #cmpl .sub { color: var(--ink-3); font-size: 11.5px; margin-top: 1px; }
+  #cmpl .via { color: var(--ink-3); font-size: 11.5px; margin-top: 5px; }
+  #cmpl .via + .txt { margin-top: 1px; }
+  #cmpl .txt { color: var(--ink-2); margin-top: 5px; font: 11.5px/1.45 var(--mono); }   /* the library's comments align columns */
+  #cmpl .txt .pl { white-space: pre-wrap; }
+  #cmpl .txt .fx { white-space: pre; }   /* a table or code line keeps its columns: the pane scrolls sideways */
+  #cmpl .cdoc { overflow-x: auto; }
+  #cmhint { max-width: min(560px, calc(100vw - 12px)); border-radius: 8px; padding: 5px 9px; color: var(--ink-2); pointer-events: none; }
+  #cmhint .nm { color: var(--ink); }
+  #cmhint b { color: var(--accent-text); font-weight: 600; }
+  #cmhint .txt { font-family: var(--font); color: var(--ink-3); font-size: 11.5px; margin-top: 2px; white-space: normal; }
+
+  /* ---- sheets: the about card (ⓘ) and Claude's settings (the help tab's gear), each over
+     a dimmed window. Inside our own view: nothing the host has to allow. Esc, ×, or a click
+     on the dimmed part closes one. ---- */
+  .sheetwrap {
+    position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 8; display: none;
+    align-items: center; justify-content: center; padding: 16px; background: var(--scrim);
+  }
+  .sheetwrap.show { display: flex; animation: fadein 140ms ease-out; }
+  .sheetwrap.show .modal { animation: sheetin 180ms cubic-bezier(0.16, 1, 0.3, 1); }
+  @keyframes fadein { from { opacity: 0; } }
+  @keyframes sheetin { from { opacity: 0; transform: translateY(6px) scale(0.985); } }
+  .modal {
+    position: relative; width: 460px; max-width: 100%; max-height: 100%; overflow-y: auto; box-sizing: border-box;
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow-pop);
+    padding: 18px 20px 20px; font-size: 12.5px; color: var(--ink);
+  }
+  .modal .x { position: absolute; right: 10px; top: 10px; }
+  .modal h2 { font: 600 15px var(--font); margin: 0; display: flex; align-items: center; gap: 8px; }
+  .modal .lede { color: var(--ink-2); margin: 3px 0 0; }
+  .modal .sec { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+  .modal .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .modal .lbl { font-weight: 600; }
+  .modal .sub.listednote { color: var(--warn); margin-top: 5px; }
+  .modal .sub.listednote[hidden] { display: none; }
+  .modal .sub { display: block; font-weight: 400; color: var(--ink-3); font-size: 12px; margin-top: 1px; }
+  .modal .lbl + .grid, .modal .lbl + .models, .modal .lbl + .keyform { margin-top: 8px; }
+  .modal a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 2px; }
+  .modal a:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .seg { display: inline-flex; background: var(--raised); border-radius: 10px; padding: 3px; gap: 2px; flex: none; }
+  .seg button { border: 0; background: transparent; color: var(--ink-2); font: 500 12px var(--font); padding: 3px 10px; border-radius: 7px; cursor: pointer; }
+  .seg button.on { background: var(--raised-on); color: var(--ink); box-shadow: var(--seg-shadow); }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; color: var(--ink-2); align-items: baseline; }
+  .keys kbd { font: 12px var(--font); color: var(--ink); background: var(--raised); border-radius: 5px; padding: 1px 6px; justify-self: start; letter-spacing: 0.04em; white-space: nowrap; }
+  /* the about sheet: the Ink & Switch logo left of the name and byline, sized so that its
+     rectangle (rows 52–340 of the 414-px-tall logo) runs from the top of the name's capitals
+     to the byline's baseline; a mask in the text colour, so it suits either theme */
+  #about .ahead { display: flex; align-items: flex-start; gap: 11px; }
+  #about .aname { font-size: 15px; font-weight: 600; }
+  #about .aname span { color: var(--ink-3); font-weight: 400; font-size: 12px; margin-left: 4px; }
+  #about .aby { color: var(--ink-2); margin-top: 2px; }
+  #about a.alogo { flex: none; width: 44.2px; height: 42.7px; margin-top: 0.35px; background: var(--ink);
+    -webkit-mask: var(--islogo) center / contain no-repeat; mask: var(--islogo) center / contain no-repeat; }
+  #about a.alogo:hover { opacity: 0.75; text-decoration: none; }
+  /* Claude's settings */
+  .keyform { display: flex; gap: 8px; align-items: center; }
+  .keyform input { flex: 1 1 auto; }
+  .keysaved { display: flex; align-items: center; gap: 8px; color: var(--ink-2); white-space: nowrap; }
+  .models { display: grid; gap: 6px; }
+  .model {
+    display: grid; grid-template-columns: 16px 1fr; gap: 10px; align-items: center; width: 100%; box-sizing: border-box; text-align: left;
+    padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--ink); font: inherit; cursor: pointer;
+  }
+  .model:hover { border-color: var(--line-2); }
+  .model.on { border-color: var(--ink-3); background: var(--raised); }
+  .model .r { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--line-2); box-sizing: border-box; }
+  .model.on .r { border: 4.5px solid var(--ink); }
+  .model b { font-weight: 600; }
+  .model span.w { color: var(--ink-3); margin-left: 6px; }
+  .switch { -webkit-appearance: none; appearance: none; width: 30px; height: 18px; border-radius: 9px; background: var(--line-2); position: relative; flex: none; cursor: pointer; margin: 0; transition: background 120ms; }
+  .switch::after { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1); }
+  .switch:checked { background: var(--primary-bg); }
+  .switch:checked::after { background: var(--primary-ink); }
+  .switch:checked::after { transform: translateX(12px); }
+
+  /* ---- the editors (CodeMirror), themed from the tokens ---- */
+  .CodeMirror { height: 100%; font: 13px/1.6 var(--mono); }
+  .cm-s-up.CodeMirror { background: var(--panel); color: var(--ink); }
+  .cm-s-up .CodeMirror-gutters { background: var(--panel); border: 0; }
+  .cm-s-up .CodeMirror-linenumber { color: var(--ink-3); padding: 0 10px 0 6px; }
+  .cm-s-up .CodeMirror-lines { padding: 8px 0; }
+  /* the patch's @library line, shown as what it means (the text stays in the file) */
+  .stampchip { display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 6px 0 7px; margin: 1px 0; vertical-align: top; box-sizing: border-box;
+    font: 500 11.5px var(--font); color: var(--ink-2); background: var(--raised); border-radius: 4px; cursor: pointer; white-space: nowrap; transition: color 120ms, box-shadow 120ms; }
+  .stampchip:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); }
+  .stampchip b { font-weight: 600; color: var(--ink); }
+  .stampchip .pin { color: var(--ink-3); }
+  .stampchip svg { color: var(--ink-3); }
+  .cm-s-up .CodeMirror-cursor { border-left: 2px solid var(--accent); }
+  .cm-s-up div.CodeMirror-selected { background: var(--sel); }
+  .cm-s-up.CodeMirror-focused div.CodeMirror-selected { background: var(--sel-focused); }
+  .cm-s-up .CodeMirror-line::selection, .cm-s-up .CodeMirror-line > span::selection, .cm-s-up .CodeMirror-line > span > span::selection { background: var(--sel-focused); }
+  .cm-s-up .CodeMirror-activeline-background { background: var(--active-line); }
+  .cm-s-up .cm-keyword { color: var(--c-keyword); }
+  .cm-s-up .cm-def { color: var(--c-def); }
+  .cm-s-up .cm-string, .cm-s-up .cm-string-2 { color: var(--c-string); }
+  .cm-s-up .cm-number, .cm-s-up .cm-atom { color: var(--c-number); }
+  .cm-s-up .cm-comment { color: var(--c-comment); }
+  .cm-s-up .cm-variable-2 { color: var(--c-var2); }   /* locals and parameters: teal, never near the error red */
+  .cm-s-up .cm-variable-3, .cm-s-up .cm-type { color: var(--c-type); }
+  .cm-s-up .cm-operator { color: var(--c-op); }
+  .cm-s-up .cm-property, .cm-s-up .cm-variable { color: var(--ink); }
+  .cm-s-up .CodeMirror-matchingbracket { color: var(--accent-text) !important; text-decoration: underline; text-underline-offset: 2px; }
+  .cm-s-up .CodeMirror-nonmatchingbracket { color: var(--err) !important; }
+  .cm-searching { background: var(--sel); border-radius: 2px; }
+
+  /* search / replace dialog (addon/dialog) */
+  .CodeMirror-dialog { background: var(--panel); color: var(--ink); border-bottom: 1px solid var(--line); padding: 7px 12px; font: 12.5px/1.5 var(--font); }
+  .CodeMirror-dialog input { background: var(--well); color: var(--ink); border: 1px solid var(--field-edge); border-radius: 7px; padding: 3px 7px; font: 12.5px var(--mono); width: 22em; }
+  .CodeMirror-dialog input:focus { outline: none; border-color: var(--accent); }
+  .CodeMirror-dialog .CodeMirror-search-hint { color: var(--ink-3) !important; }   /* search.js sets #666 inline */
+
+  /* the line an error points at: gutter dot, tinted line, the message under it */
+  .CodeMirror-gutter.errors { width: 14px; }
+  .err-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--err); margin: 8px 0 0 5px; }
+  .err-line { background: var(--err-tint); }
+  .err-widget {
+    color: var(--err); background: var(--err-tint); border: 1px solid var(--err); border-radius: 7px;
+    margin: 2px 12px 4px 4px; padding: 3px 9px; font: 12px/1.5 var(--mono); white-space: pre-wrap;
+  }
+  .err-widget .sub { display: block; font: 12px/1.5 var(--font); color: var(--ink-2); }   /* what still runs, and where else to look */
+  .err-near { background: var(--err-tint); opacity: 0.55; }
+
+  /* Messages from log(), setStatus() and the host: shown over the editors for a
+     couple of seconds, then gone. Errors stay in the status pill. */
+  #toast {
+    position: absolute; left: 50%; bottom: 16px; transform: translate(-50%, 4px);
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line-2); box-shadow: var(--shadow-pop);
+    border-radius: 10px; padding: 7px 14px; pointer-events: none; z-index: 5;
+    opacity: 0; transition: opacity 300ms ease, transform 300ms cubic-bezier(0.16, 1, 0.3, 1); max-width: 85%;
+    white-space: pre-wrap; overflow: hidden; text-align: left; font: 12px/1.5 var(--mono);
+  }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }   /* read aloud, not shown */
+  /* After the library menu switched the patch: what that did, and the way back (6 s). */
+  #notice {
+    position: absolute; left: 50%; bottom: 16px; transform: translate(-50%, 4px); z-index: 6;
+    display: flex; align-items: center; gap: 12px; max-width: 85%; box-sizing: border-box;
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line-2); box-shadow: var(--shadow-pop);
+    border-radius: 10px; padding: 6px 6px 6px 14px; font: 12.5px/1.4 var(--font);
+    opacity: 0; pointer-events: none; transition: opacity 300ms ease, transform 300ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  #notice .nt { min-width: 0; }
+  #notice .nt b { font-weight: 600; }
+  #notice .btn { height: 26px; }
+  #notice.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; transition: opacity 80ms ease, transform 160ms cubic-bezier(0.16, 1, 0.3, 1); }
+  #notice.show + #toast { bottom: 62px; }   /* the log line stays readable above it */
+  body.on-chat #notice { bottom: 112px; }
+  body.collapsed #notice { bottom: 40px; }   /* above the handle that brings the code back */     /* on the help tab, above the composer and its menus */
+  body.on-chat #toast { bottom: 112px; }
+  body.on-chat #notice.show + #toast { bottom: 158px; }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); transition: opacity 80ms ease, transform 160ms cubic-bezier(0.16, 1, 0.3, 1); }
+
+  /* a narrow window: the bar keeps every control, a little tighter; the status chips say
+     less (shortStatus), and the file button drops its "in this project only" tag first */
+  @media (max-width: 900px) {
+    #kbd { font-size: 0; gap: 0; }   /* "no focus": its icon (and tooltip) */
+    button.file.titled .ftag { display: none; }   /* the name matters more; the tooltip says it isn't in a file */
+    button.file.titled .ftext { color: var(--ink-2); font-weight: 500; }   /* …and the lighter name, as for any unlinked patch */
+  }
+  @media (max-width: 760px) {
+    #bar { gap: 6px; padding-left: 8px; padding-right: 6px; }
+    .tab { padding: 4px 8px; }
+    .stat .ptext { display: none; }
+    .stat .pshort { display: inline; }
+    #chathead .hint { display: none; }
+  }
+  @media (max-width: 680px) {
+    #tabchat .spark { display: none; }   /* help keeps its word; the ✦ goes, so the file's name keeps its room */
+    .tab { padding: 4px 7px; }
+  }
+  @media (max-width: 620px) {
+    .stat { padding: 0 6px 0 8px; gap: 4px; }   /* still a word: a colour alone doesn't say the state */
+  }
+  /* very narrow: the file's controls get a row of their own under the tabs */
+  @media (max-width: 560px) {
+    #bar { flex-wrap: wrap; row-gap: 8px; }
+    .group { order: 2; flex-basis: 100%; }
+    #tabs { margin-right: auto; }
+    .stat { padding: 0 7px 0 9px; gap: 6px; }
+    .stat .pshort { display: inline; }   /* the file's row has room for the word again */
+  }
+  .theme-flip *, .theme-flip *::before, .theme-flip *::after { transition: none !important; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+</style>
+<script>
+  // The theme: 'auto' follows the host's appearance (the web view reports it as
+  // prefers-color-scheme), or 'dark' / 'light'. Native remembers the choice for every
+  // instance on this Mac (__setThemePref on ready); the patch's UI follows (__uiTheme).
+  (function () {
+    var pref = 'auto', mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+    function resolved() { return pref === 'auto' ? (mq && mq.matches ? 'light' : 'dark') : pref; }
+    function apply() {
+      var t = resolved(), root = document.documentElement;
+      if (root.getAttribute('data-theme') !== t) {   // a theme flips at once: no colour transitions
+        root.classList.add('theme-flip');
+        root.setAttribute('data-theme', t);
+        void root.offsetWidth;
+        setTimeout(function () { root.classList.remove('theme-flip'); }, 0);
+      }
+      if (window.__uiTheme) window.__uiTheme(t);
+      var seg = document.getElementById('themeseg');
+      if (seg) Array.prototype.forEach.call(seg.children, function (b) { b.classList.toggle('on', b.getAttribute('data-theme') === pref); });
+    }
+    if (mq) { if (mq.addEventListener) mq.addEventListener('change', apply); else if (mq.addListener) mq.addListener(apply); }
+    window.__setThemePref = function (p) { pref = p === 'dark' || p === 'light' ? p : 'auto'; apply(); };
+    window.__themePref = function () { return pref; };
+    window.__theme = resolved;
+    apply();
+  })();
+</script>
+</head>
+<body>
+<div id="root" class="tab-patch">
+<div id="left">
+  <div id="params" class="hide"></div>
+  <div id="uipanel"></div>
+  <div id="emptyui"><b>This patch has no controls.</b><span>Its code declares no param() and no ui(). Show the code to add some.</span></div>
+  <div id="sheet">
+    <div id="uisplit" tabindex="0" role="separator" aria-orientation="horizontal" aria-label="Room for the patch's UI" title="Drag to give the patch's UI more or less room (it fits itself again when another patch is loaded); double-click to fit. With the keyboard: &#8593;/&#8595;, Return to fit"></div>
+    <div id="bar">
+      <div id="tabs" role="tablist">
+        <button id="tabpatch" class="tab on" role="tab" aria-selected="true" data-tip="The patch: this instance's code."><span class="dot"></span>patch</button>
+        <button id="tablib" class="tab" role="tab" aria-selected="false" data-tip="The library: code your patches share, loaded before the patch. Each patch names its library; the default is built in, and you can make your own."><span class="dot"></span>library</button>
+        <button id="tabchat" class="tab chat" role="tab" aria-selected="false" aria-label="help" data-tip="Help: ask Claude for a patch, or a change to the patch or the library (&#8984;J; again to go back)"><svg class="i spark" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2c.3 3.4 1.9 5.2 5.6 5.8-3.7.6-5.3 2.4-5.6 5.8-.3-3.4-1.9-5.2-5.6-5.8C6.1 6.4 7.7 4.6 8 1.2z" fill="currentColor"/></svg><span class="dot"></span><span class="tl">help</span></button>
+      </div>
+      <div class="group" id="patchhead">
+        <button id="file" class="file" aria-haspopup="menu"><span class="ftext">untitled</span><span class="ftag">in this project only</span><svg class="i chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <input id="newname" class="newname" placeholder="name, then Enter" spellcheck="false">
+        <button id="status" class="stat" aria-haspopup="menu"><span class="dot"></span><span class="ptext">connecting&hellip;</span><span class="pshort"></span><svg class="i chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <span class="spacer"></span>
+        <span class="split"><button id="run" class="btn primary" title="Save: compile and run, keeping state and knobs (&#8984;S)">Save</button><button id="runmore" class="btn primary more" aria-haspopup="menu" aria-expanded="false" aria-label="More ways to save: restart" title="Save and restart: fresh state, with the knobs kept or at their defaults"><svg class="i" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button></span>
+      </div>
+      <div class="group" id="libhead">
+        <button id="libfile" class="file" aria-haspopup="menu"><span class="ftext">default library</span><span class="ftag">read-only</span><svg class="i chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <input id="libnewname" class="newname" placeholder="name, then Enter" spellcheck="false">
+        <button id="libstatus" class="stat blank" aria-haspopup="menu"><span class="dot"></span><span class="ptext"></span><span class="pshort"></span><svg class="i chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <span class="spacer"></span>
+        <button id="libcopy" class="btn primary" title="This library is read-only (built in, or one you received). Make my own copy: a library of yours with the same files, which this patch then uses.">Make my own copy</button>
+        <span class="split" id="libsavesplit"><button id="libsave" class="btn primary" title="Save the library: writes the file and restarts this instance from scratch — fresh state, knobs kept (&#8984;S in this tab; &#8997;&#8679;&#8984;S: knobs to their defaults too)">Save</button><button id="libsavemore" class="btn primary more" aria-haspopup="menu" aria-expanded="false" aria-label="More ways to save the library" title="Save the library, restart with the knobs at their defaults"><svg class="i" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button></span>
+      </div>
+      <div class="group" id="chathead">
+        <span class="hint">Claude sees the patch and the library, and edits both.</span>
+        <span class="spacer"></span>
+        <button id="chatclear" class="btn ghost" title="Clear the conversation">Clear</button>
+        <button id="chatgear" class="btn icon" aria-label="Claude settings" title="Claude: API key, model, thinking"><svg class="i" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+      </div>
+      <span id="kbd" title="Keyboard input isn't reaching the editor. Click in the code; if that doesn't help, the host has the keyboard."><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>no focus</span>
+      <span class="vsep"></span>
+      <button id="aboutbtn" class="btn icon" aria-label="About Universal Plug-In" title="About Universal Plug-In: theme, keyboard shortcuts"><svg class="i" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 11v6"/><path d="M12 7.5v.5"/></svg></button>
+      <button id="popbtn" class="btn icon" aria-label="Open the editor in its own window" title="Open the editor in its own window, any size or shape (&#8679;&#8984;J); again to bring it back"><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></button>
+      <button id="collapsebtn" class="btn icon" aria-label="Hide the code" title="Hide the code: the patch's UI takes the window (&#8984;\; the handle at the bottom, or &#8984;\ again, brings it back)"><svg class="i" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+    </div>
+    <div id="libeditor" class="pane"></div>
+    <div id="editor" class="pane"></div>
+    <div id="chat" class="fresh">
+      <div id="chatintro">
+        <section class="half">
+          <h2>How a patch works</h2>
+          <ul class="primer">
+            <li><code>process(inputs, outputs)</code> runs once per frame of audio: put a number in each output.</li>
+            <li><code>param("Cutoff", {min, max})</code> makes a knob; read its <code>.value</code>.</li>
+            <li><code>state</code> keeps what should survive a save.</li>
+          </ul>
+          <div class="links"><button class="try" data-help="api" title="docs/api.md on GitHub, in your browser">API reference ↗</button><button class="try" data-help="examples">Examples</button><button class="try" data-help="keys">Keyboard shortcuts</button></div>
+        </section>
+        <section class="half claude">
+          <h2>Ask Claude</h2>
+          <p>Describe a patch, or a change to this one. Claude reads the patch and its library, edits them, and sees whether they compile; each edit shows up here with its diff and a Revert button.</p>
+          <div class="tries">
+            <button class="try">Make a warm pad that swells in slowly</button>
+            <button class="try">Add a chorus to this patch</button>
+            <button class="try">Why don’t I hear anything?</button>
+            <button class="try">Explain what this patch does</button>
+          </div>
+          <p class="needkey">Claude needs an Anthropic API key (usage is billed to your account). <button class="btn" id="chataddkey">Add a key…</button></p>
+        </section>
+      </div>
+      <div id="transcript"></div>
+      <div class="composer">
+        <textarea id="chatinput" rows="1" placeholder="Ask for a patch, or a change… (&#8984;&#8629; to send)"></textarea>
+        <div class="crow">
+          <select id="chatmodel" class="file" title="The model for the next turn (the gear says more about each)"></select>
+          <select id="chateffort" class="file" title="Effort: how hard the model thinks before answering"><option value="low">low</option><option value="medium">medium</option><option value="high" selected>high</option><option value="xhigh">extra high</option><option value="max">max</option></select>
+          <span class="spacer"></span>
+          <button id="chatstop" class="btn" title="Stop (Esc)"><svg class="i" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor"/></svg></button>
+          <button id="chatsend" class="btn" title="Send (&#8984;&#8629;)"><svg class="i" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <button id="expand" title="Show the code"><svg class="i" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg><span class="dot"></span>code</button>
+</div>
+<div id="versions"></div>
+<div id="statmenu" role="menu"></div>
+<div id="savemenu" role="menu"></div>
+<div id="filemenu" role="menu" tabindex="-1"></div>
+<div class="sheetwrap" id="aboutsheet">
+  <div class="modal" id="about" role="dialog" aria-modal="true" aria-label="About Universal Plug-In">
+    <button class="btn icon x" data-close aria-label="Close" title="Close (Esc)"><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <div class="ahead">
+      <a class="alogo" href="#" data-url="https://www.inkandswitch.com" title="Ink &amp; Switch" aria-label="Ink &amp; Switch"></a>
+      <div>
+        <div class="aname">Universal Plug-In <span id="aboutver"></span></div>
+        <div class="aby">by <a href="#" data-url="https://alexwarth.github.io/">Alex Warth</a> @ <a href="#" data-url="https://www.inkandswitch.com">Ink &amp; Switch</a> · <a href="#" data-url="https://github.com/inkandswitch/universal-plugin">source &amp; docs</a></div>
+      </div>
+    </div>
+    <div class="sec row"><span class="lbl">Theme<span class="sub">Auto follows the host's appearance.</span></span><span class="seg" id="themeseg"><button data-theme="auto">Auto</button><button data-theme="dark">Dark</button><button data-theme="light">Light</button></span></div>
+    <div class="sec row"><span class="lbl">Parameters exported to the DAW<span class="sub">How many of a patch's parameters the DAW gets as its own controls, counting from the first. It names them Knob 1, Knob 2&hellip;</span><span class="sub listednote" id="listednote" hidden></span></span><span class="seg" id="listedseg" role="group" aria-label="Parameters exported to the DAW"><button data-n="0">None</button><button data-n="8">8</button><button data-n="16">16</button><button data-n="32">32</button><button data-n="64">64</button></span></div>
+    <div class="sec row"><span class="lbl">Suggestions<span class="sub">Names from the library and the patch. When asked: &#8963;Space.</span></span><span class="seg" id="suggestseg"><button data-suggest="type">As you type</button><button data-suggest="ask">When asked</button><button data-suggest="off">Off</button></span></div>
+    <div class="sec row"><label class="lbl" for="hintswitch">Argument hints<span class="sub">Inside a call's parentheses: its arguments, the one you're on in bold.</span></label><input type="checkbox" class="switch" id="hintswitch"></div>
+    <div class="sec"><div class="lbl">Keyboard shortcuts</div><div class="keys grid">
+      <kbd>&#8984;S</kbd><span>Save: run the new code; state and knobs stay</span>
+      <kbd>&#8679;&#8984;S</kbd><span>Restart: save, then start from scratch; knobs stay</span>
+      <kbd>&#8997;&#8679;&#8984;S</kbd><span>Restart with default knobs: save, then start as if new</span>
+      <kbd>&#8984;J</kbd><span>Help (Claude), and back to the code</span>
+      <kbd>&#8679;&#8984;J</kbd><span>The editor in a window of its own, and back</span>
+      <kbd>&#8984;\</kbd><span>Hide the code: the instrument alone, and back</span>
+      <kbd>&#8984;F</kbd><span>Find in the code (&#8984;&#8997;F replaces)</span>
+      <kbd>&#8963;Space</kbd><span>Suggest names (&#8984;I also works; typing does too, unless Suggestions says otherwise)</span>
+    </div></div>
+  </div>
+</div>
+<div class="sheetwrap" id="claudesheet">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Claude">
+    <button class="btn icon x" data-close aria-label="Close" title="Close (Esc)"><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <h2><svg class="i" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2c.3 3.4 1.9 5.2 5.6 5.8-3.7.6-5.3 2.4-5.6 5.8-.3-3.4-1.9-5.2-5.6-5.8C6.1 6.4 7.7 4.6 8 1.2z" fill="currentColor"/></svg> Claude</h2>
+    <p class="lede">Runs on your own Anthropic API key; what it uses is billed to that key's account.</p>
+    <div class="sec">
+      <div class="row"><span class="lbl">API key<span class="sub">Kept on this Mac, in the plug-in's own container (not in ~/Music). Never shown here.</span></span>
+        <span class="keysaved" id="keysaved"><span class="dot ok"></span>saved <button class="btn" id="keyreplace">Replace&hellip;</button></span></div>
+      <div class="keyform" id="keyform" style="margin-top:8px"><input id="chatkey" type="password" placeholder="sk-ant-&hellip;" spellcheck="false" autocomplete="off"><button id="chatkeysave" class="btn primary">Save</button></div>
+      <div class="sub" id="keyhint" style="margin-top:6px">No key yet? Make one at <a href="#" data-url="https://console.anthropic.com/settings/keys">console.anthropic.com</a>.</div>
+    </div>
+    <div class="sec"><div class="lbl">Model<span class="sub">For the next turn; the menu under the prompt switches it too.</span></div><div class="models" id="models"></div></div>
+    <div class="sec row"><label class="lbl" for="chatthink">Show Claude's thinking<span class="sub">A summary in the transcript, as it thinks.</span></label><input type="checkbox" class="switch" id="chatthink"></div>
+  </div>
+</div>
+<div id="srstatus" class="sr" aria-live="polite"></div>
+<div id="notice" role="status"><span class="nt"></span><button class="btn" type="button">Switch back</button></div>
+<div id="toast"></div>
+</div>
+
+
+<script src="codemirror.js"></script>
+<script src="javascript.js"></script>
+<script src="dialog.js"></script>
+<script src="searchcursor.js"></script>
+<script src="search.js"></script>
+<script src="comment.js"></script>
+<script src="matchbrackets.js"></script>
+<script src="closebrackets.js"></script>
+<script src="active-line.js"></script>
+<script src="sublime.js"></script>
+<!-- dev-mock.js is inert inside the real plug-in; in a browser it fakes the native bridge. -->
+<script src="dev-mock.js"></script>
+<script>
+  // VS Code-flavoured editing on top of CodeMirror's sublime keymap: multiple cursors
+  // (⌘D next occurrence, ⌘⇧L all, ⌘⌥↑/↓ add a cursor, ⌥-click, Esc back to one), line
+  // moves and copies (⌥↑/↓, ⇧⌥↑/↓), ⌘⇧K delete line, ⌘↩ / ⇧⌘↩ insert a line, ⌘] / ⌘[ and
+  // ⇧Tab indent, ⌘L select line, ⌘/ comment; auto-closing brackets, bracket matching, the
+  // active line. Search (⌘F, ⌘G, ⌘⌥F) comes from the search addon. ⌘J is ours (the chat).
+  // ⌃Space and ⌘I open the autocomplete (complete.js; typing opens it too).
+  // Unbound from sublime's map: ⌘I/⇧⌘I (a second, incremental find) and ⌘M (go to bracket:
+  // ⌘M is "minimize" everywhere else; ⇧⌘M, select between brackets, stays). ⌘H is replace,
+  // as in Sublime, besides ⌘⌥F. Everything else (⌘K chords, ⇧⌘D duplicate, ⇧⌘[ ] fold…)
+  // is sublime's.
+  CodeMirror.commands.copyLineUp = function (cm) {
+    cm.operation(function () {
+      cm.listSelections().forEach(function (sel) {
+        var from = Math.min(sel.anchor.line, sel.head.line), to = Math.max(sel.anchor.line, sel.head.line);
+        var text = cm.getRange({ line: from, ch: 0 }, { line: to, ch: cm.getLine(to).length });
+        cm.replaceRange(text + '\n', { line: from, ch: 0 }, null, '+copyLine');
+      });
+    });
+  };
+  if (!CodeMirror.commands.selectAllOccurrences) CodeMirror.commands.selectAllOccurrences = function (cm) {
+    var before = -1;
+    while (cm.listSelections().length !== before) { before = cm.listSelections().length; cm.execCommand('selectNextOccurrence'); }
+  };
+  function makeEditor(id) {
+    return CodeMirror(document.getElementById(id), {
+      mode: 'javascript',
+      theme: 'up',              // the tokens' colours (see .cm-s-up)
+      lineNumbers: true,
+      gutters: ['errors', 'CodeMirror-linenumbers'],
+      indentUnit: 2,
+      tabSize: 2,
+      value: '// loading…',
+      keyMap: 'sublime',
+      dragDrop: false,          // no dragging of selected text (see the dragstart handler)
+      autoCloseBrackets: true,
+      matchBrackets: true,
+      styleActiveLine: true,
+      configureMouse: function (cm, repeat, ev) { return { addNew: ev.altKey }; },   // ⌥-click adds a cursor
+      extraKeys: {
+        'Cmd-/': 'toggleComment', 'Ctrl-/': 'toggleComment',
+        'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
+        'Shift-Alt-Up': 'copyLineUp', 'Shift-Alt-Down': 'duplicateLine',
+        'Cmd-Shift-K': 'deleteLine',
+        'Cmd-Alt-Up': 'addCursorToPrevLine', 'Cmd-Alt-Down': 'addCursorToNextLine',
+        'Cmd-Shift-L': 'selectAllOccurrences',
+        'Cmd-]': 'indentMore', 'Cmd-[': 'indentLess', 'Shift-Tab': 'indentLess',
+        'Cmd-J': false, 'Shift-Cmd-J': false,
+        'Cmd-I': false, 'Shift-Cmd-I': false, 'Cmd-M': false
+      }
+    });
+  }
+  var cm = makeEditor('editor');        // the patch
+  var cmLib = makeEditor('libeditor');  // the library
+  var activeCm = cm;                    // where ⌘S goes: the editor of the tab that's showing
+
+  // ---- the tabs: 'patch' (the default, where the work is), 'lib', or 'chat' (Claude) ----
+  // The hidden editors keep everything at zero height; switching refreshes them
+  // and, when the file switched to is in error, shows the line. activeCm is the
+  // editor of the code tab showing (or last shown, from the help tab).
+  var rootEl = document.getElementById('root');
+  var tab = 'patch';
+  var lastCodeTab = 'patch';   // where ⌘J goes back to
+  var errMarks = { patch: null, lib: null };   // the line each editor marks (see showErrorAtLine)
+  try { localStorage.removeItem('split'); localStorage.removeItem('chatOpen'); localStorage.removeItem('chatW'); } catch (e) {}   // older builds
+  var TAB_EL = { lib: 'tablib', patch: 'tabpatch', chat: 'tabchat' };
+  document.getElementById('tabchat').title = document.getElementById('tabchat').getAttribute('data-tip');   // the code tabs' tips come with their pills
+  function showTab(which) {
+    tab = which;
+    if (noticeTab && noticeTab !== which && typeof hideSwitchNotice === 'function') hideSwitchNotice();
+    if (which !== 'chat') { activeCm = which === 'lib' ? cmLib : cm; lastCodeTab = which; }
+    rootEl.className = 'tab-' + which + (libFrozen() ? ' lib-frozen' : '');
+    document.body.classList.toggle('on-chat', which === 'chat');   // the notice and toasts sit above the composer
+    Object.keys(TAB_EL).forEach(function (k) { var t = document.getElementById(TAB_EL[k]); t.classList.toggle('on', k === which); t.setAttribute('aria-selected', k === which ? 'true' : 'false'); });
+    cm.refresh(); cmLib.refresh();
+    if (window.__uiTab) window.__uiTab();
+    // Only the showing editor is in the Tab order: the other sits at zero height, and Tab
+    // into it lost the focus somewhere invisible. (The help tab: neither.)
+    cm.getInputField().tabIndex = which === 'patch' ? 0 : -1;
+    cmLib.getInputField().tabIndex = which === 'lib' ? 0 : -1;   // the patch's UI is smaller on the help tab
+    var m = errMarks[which];
+    if (m) { var n = m.editor.getLineNumber(m.line); if (n !== null) m.editor.scrollIntoView({ line: n, ch: 0 }, 80); }
+  }
+  Object.keys(TAB_EL).forEach(function (which) {
+    document.getElementById(TAB_EL[which]).addEventListener('click', function () {
+      showTab(which);
+      if (which === 'chat') document.getElementById('chatinput').focus(); else activeCm.focus();
+    });
+  });
+  showTab('patch');
+  Array.prototype.forEach.call(document.querySelectorAll('[aria-haspopup]'), function (b) { b.setAttribute('aria-expanded', 'false'); });
+  cm.getInputField().setAttribute('aria-label', 'Patch code');
+  cmLib.getInputField().setAttribute('aria-label', 'Library code');
+  // ←/→ between the tabs (the tab list's own keys); the tab is picked, the focus stays on it.
+  document.getElementById('tabs').addEventListener('keydown', function (e) {
+    var order = ['patch', 'lib', 'chat'], i = order.indexOf(tab);
+    var to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: 2 }[e.key];
+    if (to == null) return;
+    e.preventDefault();
+    var which = order[(to + 3) % 3];
+    showTab(which); document.getElementById(TAB_EL[which]).focus();
+  });
+
+  // ---- collapsed: the code sheet goes and the patch's UI takes the window ----
+  // Not remembered: a reopened window shows the code again.
+  // The sheet slides off the bottom edge and the UI takes the window; back, it rises again.
+  var sheetEl = document.getElementById('sheet');
+  function setCollapsed(on) {
+    var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (on) {
+      if (document.body.classList.contains('collapsed') || sheetEl.classList.contains('away')) return;
+      var done = false;
+      var finish = function () {
+        if (done) return; done = true;
+        document.body.classList.add('collapsed'); sheetEl.classList.remove('away');
+        if (window.__uiResized) window.__uiResized();
+      };
+      if (still) { finish(); return; }
+      sheetEl.classList.add('away');
+      sheetEl.addEventListener('transitionend', finish, { once: true });
+      setTimeout(finish, 320);   // in case no transition ends (a hidden window)
+    } else {
+      if (!document.body.classList.contains('collapsed')) return;
+      if (!still) sheetEl.classList.add('away');
+      document.body.classList.remove('collapsed');
+      if (window.__uiResized) window.__uiResized();
+      void sheetEl.offsetHeight;   // start from below the edge, then rise
+      sheetEl.classList.remove('away');
+      cm.refresh(); cmLib.refresh();
+      if (tab !== 'chat') activeCm.focus();
+    }
+  }
+  document.getElementById('collapsebtn').addEventListener('click', function () { setCollapsed(true); });
+  // ⌘\ flips between the instrument alone and the code (the patch's UI forwards it too).
+  window.__toggleCollapsed = function () { setCollapsed(!document.body.classList.contains('collapsed')); };
+  document.addEventListener('keydown', function (e) {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) { e.preventDefault(); window.__toggleCollapsed(); }
+  });
+  document.getElementById('expand').addEventListener('click', function () { setCollapsed(false); });
+
+  // ---- the theme, in the about sheet: Auto / Dark / Light (native remembers it) ----
+  Array.prototype.forEach.call(document.getElementById('themeseg').children, function (b) {
+    b.addEventListener('click', function () {
+      var t = b.getAttribute('data-theme');
+      window.__setThemePref(t);
+      post({ type: 'setTheme', theme: t });
+    });
+  });
+  window.__setThemePref(window.__themePref());   // mark the current choice in the card
+
+  // ---- how many knobs Live lists by itself (native remembers it; a host reads it once, when
+  // it creates the device, so the choice is for plug-ins added from now on) ----
+  window.__setListedParameters = function (chosen, here) {
+    Array.prototype.forEach.call(document.getElementById('listedseg').children, function (b) {
+      var on = +b.getAttribute('data-n') === chosen;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    var note = document.getElementById('listednote');   // a DAW reads this once, when it creates the device
+    note.hidden = chosen === here;
+    note.textContent = 'This plug-in was added with ' + (here || 'none') + '. Add it again for ' + (chosen || 'none') + '.';
+  };
+  Array.prototype.forEach.call(document.getElementById('listedseg').children, function (b) {
+    b.addEventListener('click', function () { post({ type: 'setListedParameters', count: +b.getAttribute('data-n') }); });
+  });
+
+  function post(msg) {
+    try { window.webkit.messageHandlers.bridge.postMessage(msg); } catch (e) {}
+  }
+
+  // ---- sheets: the about card (ⓘ) and Claude's settings (the gear) ----
+  // One at a time, over a dimmed window; Esc, ×, or a click on the dimmed part closes it.
+  var openSheetEl = null;
+  function openSheet(id) {
+    closeStatMenu();
+    if (openSheetEl) closeSheet();
+    openSheetEl = document.getElementById(id);
+    openSheetEl.classList.add('show');
+    var first = sheetFocusables()[0]; if (first) first.focus({ preventScroll: true });   // the keyboard goes in with it
+  }
+  function sheetFocusables() {
+    if (!openSheetEl) return [];
+    return Array.prototype.filter.call(openSheetEl.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'),
+      function (el) { return !el.disabled && el.offsetParent !== null; });
+  }
+  document.addEventListener('keydown', function (e) {   // Tab stays inside an open sheet
+    if (e.key !== 'Tab' || !openSheetEl) return;
+    var f = sheetFocusables(); if (!f.length) return;
+    var i = f.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && (i < 0 || i === f.length - 1)) { e.preventDefault(); f[0].focus(); }
+  }, true);
+  function closeSheet() {
+    if (!openSheetEl) return;
+    openSheetEl.classList.remove('show');
+    openSheetEl = null;
+    if (tab === 'chat') document.getElementById('chatinput').focus(); else activeCm.focus();
+  }
+  window.__openSheet = openSheet; window.__closeSheet = closeSheet;
+  Array.prototype.forEach.call(document.querySelectorAll('.sheetwrap'), function (w) {
+    w.addEventListener('mousedown', function (e) { if (e.target === w) closeSheet(); });
+    Array.prototype.forEach.call(w.querySelectorAll('[data-close]'), function (b) { b.addEventListener('click', closeSheet); });
+    Array.prototype.forEach.call(w.querySelectorAll('a[data-url]'), function (a) {
+      a.addEventListener('click', function (e) { e.preventDefault(); post({ type: 'openURL', url: a.getAttribute('data-url') }); });
+    });
+  });
+  document.getElementById('aboutbtn').addEventListener('click', function () {
+    if (openSheetEl && openSheetEl.id === 'aboutsheet') closeSheet(); else openSheet('aboutsheet');
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    if (openSheetEl) { e.preventDefault(); e.stopPropagation(); closeSheet(); }
+    else if (statMenuFor) { e.preventDefault(); e.stopPropagation(); closeStatMenu(); activeCm.focus(); }
+    else if (fileMenuFor) { e.preventDefault(); e.stopPropagation(); closeFileMenu(); activeCm.focus(); }
+  }, true);
+
+  // ---- a status chip's menu: what the state means, the whole message, and the actions
+  // that are about the engine's state — Restart and Reload (patch), Reload (library) ----
+  var statMenuEl = document.getElementById('statmenu');
+  var statMenuFor = null;   // the chip whose menu is open
+  var SVG = function (d) { return '<svg class="i" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>'; };
+  var ICON_RESTART = SVG('<path d="M6 5v14"/><path d="M19 5L9 12l10 7z"/>');
+  var ICON_RELOAD = SVG('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><circle cx="12" cy="12" r="3.5"/><path d="M12 12V8.5"/>');
+  var ICON_LINE = SVG('<path d="M4 6h16M4 12h10M4 18h16"/>');
+  var STATE_NOTES = {
+    'edited': 'The editor has changes that aren\u2019t running yet: \u2318S saves and runs them.',
+    'compiling\u2026': 'Compiling what was just saved.',
+    'saving\u2026': 'Loading the library, then the patch again.',
+    'saved (no answer from audio engine)': 'Saved, but the audio engine hasn\u2019t answered yet.',
+    'saved (audio engine is off)': 'Saved. The host isn\u2019t running this plug-in (switched off, or the track isn\u2019t rendering); the code compiles when it resumes.',
+    'audio engine is off': 'The host isn\u2019t running this plug-in (switched off, or the track isn\u2019t rendering); the code compiles when it resumes.',
+    'waiting for audio engine': 'The audio engine hasn\u2019t reported yet.',
+    'read-only': 'This library can\u2019t be changed: it\u2019s built in, or one you received, and patches made with it rely on it staying the same. Make my own copy gives you one to change.'
+  };
+  function esc(t) { return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function item(act, icon, label, keys, desc) {
+    return '<button class="mi" role="menuitem" data-act="' + act + '">' + icon + '<span>' + label + '</span><kbd>' + keys + '</kbd>' + (desc ? '<span class="d">' + desc + '</span>' : '') + '</button>';
+  }
+  function fillStatMenu() {
+    var el = statMenuFor, isLib = el === libStatusEl, cls = el.dataset.cls || '';
+    var text = el.querySelector('.ptext').textContent;
+    var full = (isLib ? lib.error : (patch.error || patch.uiError)) || '';
+    full = full.replace(/ — (previous version still running|the previous library is still running|the patch runs without it|muted until the next save)$/, '');
+    var det;
+    if (cls === 'error') det = isLib ? 'The previous library is still running.' : 'The previous version keeps playing.';
+    else if (STATE_NOTES[text]) det = STATE_NOTES[text];
+    else if (isLib) det = libraryAbout() + (libText ? '\n' + libText : '');
+    else det = [engineText, loadText].filter(Boolean).join('\n');
+    var mark = errMarks[isLib ? 'lib' : 'patch'];
+    var line = mark ? mark.editor.getLineNumber(mark.line) : null;
+    var h = '<div class="mh"><div class="st ' + cls + '"><span class="dot"></span>' + esc(text.charAt(0).toUpperCase() + text.slice(1)) + '</div>' +
+      (det ? '<div class="det">' + esc(det) + '</div>' : '') + (cls === 'error' && full ? '<div class="msg">' + esc(full) + '</div>' : '') + '</div>';
+    if (line !== null && cls === 'error') h += item('line', ICON_LINE, 'Show line ' + (line + 1), '', '');
+    h += '<hr>';
+    if (isLib) h += item('libreload', ICON_RELOAD, 'Save, restart with default knobs', '\u2325\u21e7\u2318S', 'Save the library, then start the patch as if new: fresh state, knobs to their defaults.');
+    else {   // with an error, starting over drops the version still playing: nothing new can start
+      var stops = cls === 'error' ? ' With this error, the sound stops until it\u2019s fixed.' : '';
+      h += item('restart', ICON_RESTART, 'Restart', '\u21e7\u2318S', 'Save, then start from scratch: fresh state, knobs stay.' + stops) +
+           item('reload', ICON_RELOAD, 'Restart with default knobs', '\u2325\u21e7\u2318S', 'Save, then start as if new: fresh state, knobs to their defaults.' + stops);
+    }
+    statMenuEl.innerHTML = h;
+    var busy = document.body.classList.contains('chat-busy');
+    Array.prototype.forEach.call(statMenuEl.querySelectorAll('.mi'), function (b) {
+      var act = b.getAttribute('data-act');
+      if (busy && act !== 'line') { b.disabled = true; b.style.opacity = 0.5; b.title = 'Claude is working'; }
+      b.addEventListener('click', function () {
+        closeStatMenu();
+        if (act === 'restart' || act === 'reload') { save(act); cm.focus(); }
+        else if (act === 'libreload') { saveLibrary(true); cmLib.focus(); }
+        else if (act === 'line' && mark) { var n = mark.editor.getLineNumber(mark.line); if (n !== null) { mark.editor.setCursor({ line: n, ch: 0 }); mark.editor.scrollIntoView({ line: n, ch: 0 }, 80); } mark.editor.focus(); }
+      });
+    });
+  }
+  // Menus from the keyboard: ↑/↓ (Home/End) walk the items, Esc closes and gives the keyboard
+  // back. Opened by a click, the menu holds the focus itself (nothing looks pre-chosen); opened
+  // from the keyboard (a click with detail 0), its first item does.
+  function menuKeys(menuEl, close) {
+    menuEl.setAttribute('tabindex', '-1');
+    menuEl.addEventListener('keydown', function (e) {
+      var items = Array.prototype.slice.call(menuEl.querySelectorAll('.mi:not([disabled])')), i = items.indexOf(document.activeElement);
+      var to = { ArrowDown: i + 1, ArrowUp: i < 0 ? items.length - 1 : i - 1, Home: 0, End: items.length - 1 }[e.key];
+      if (to != null && items.length) { e.preventDefault(); items[(to + items.length) % items.length].focus(); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    });
+  }
+  function focusMenu(menuEl, byKey) {
+    var first = menuEl.querySelector('.mi:not([disabled])');
+    if (byKey && first) first.focus(); else menuEl.focus({ preventScroll: true });
+  }
+  window.__menuKeys = menuKeys; window.__focusMenu = focusMenu;   // the panel menu (ui-host.js) too
+  function openStatMenu(el, byKey) {
+    closeSheet(); closeFileMenu(); closeSaveMenu();
+    statMenuFor = el; el.classList.add('open'); el.setAttribute('aria-expanded', 'true');
+    fillStatMenu();
+    statMenuEl.classList.add('show');
+    var r = el.getBoundingClientRect(), rootR = document.getElementById('root').getBoundingClientRect();
+    var w = statMenuEl.offsetWidth;
+    statMenuEl.style.left = Math.max(8, Math.min(r.right - rootR.left - w, rootR.width - w - 8)) + 'px';
+    statMenuEl.style.top = (r.bottom - rootR.top + 6) + 'px';
+    focusMenu(statMenuEl, byKey);
+    setTimeout(function () { document.addEventListener('mousedown', statOutside, true); }, 0);
+  }
+  menuKeys(statMenuEl, function () { closeStatMenu(); if (tab !== 'chat') activeCm.focus(); });
+  function closeStatMenu() {
+    if (!statMenuFor) return;
+    statMenuFor.classList.remove('open'); statMenuFor.setAttribute('aria-expanded', 'false'); statMenuFor = null;
+    statMenuEl.classList.remove('show');
+    document.removeEventListener('mousedown', statOutside, true);
+  }
+  function statOutside(e) { if (!statMenuEl.contains(e.target) && !statMenuFor.contains(e.target)) closeStatMenu(); }
+  ['status', 'libstatus'].forEach(function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener('mousedown', function (e) { e.preventDefault(); });   // the editor keeps the keyboard
+    el.addEventListener('click', function (e) { if (statMenuFor === el) closeStatMenu(); else { closeStatMenu(); openStatMenu(el, e.detail === 0); } });
+  });
+  window.__post = post;
+
+  // ---- status: is the code in each editor the code that's loaded? ----
+  // One status chip per editor. Per file: the code last sent to native, the code
+  // native last accepted, and native's error text until the next success.
+  var statusEl = document.getElementById('status');
+  var libStatusEl = document.getElementById('libstatus');
+  var libFiles = { libraries: [], current: null, stamp: '', folder: null };
+  function libFrozen() { return !!(libFiles && libFiles.current && !libFiles.current.editable); }   // libFiles: undefined before its var runs (showTab comes first)
+  // "My library (yours) is loaded before the patch." and what's unusual about it.
+  function libraryAbout() {
+    var c = libFiles.current;
+    if (!c) return '';
+    var what = c.yours ? 'yours' : c.editable ? 'the default, editable in this development build'
+             : (c.id === 'default' ? 'built in' : 'received') + ', read-only, version ' + c.fp;
+    return c.name + ' (' + what + ') is loaded before the patch.' + (c.origin ? ' ' + c.origin : '') + (c.note ? '\n' + c.note.charAt(0).toUpperCase() + c.note.slice(1) + '.' : '');
+  }
+  var patch = { saved: null, running: null, error: null, uiError: null };
+  var lib = { saved: null, running: null, error: null };
+  var compiling = false;
+  var compileTimer = null;   // "compiling…" for too long means the engine isn't answering
+  var engineSilent = false;
+  var libSaving = false;     // the compile in flight was started by a library change
+  var engineAlive = true;    // the host is calling our render block (false: switched off?)
+
+  // Short in the pill; the full error text stays in the tooltip and at the line.
+  function errorSummary(text) {
+    var m = /^(.*?) error \((?:dsp\.js|library\.js|library\/[^:)]+):(\d+)/.exec(text || '');
+    if (m) return (m[1] === 'compile' ? 'error' : m[1] + ' error') + ' — see line ' + m[2];
+    return text;
+  }
+
+  function updateStatus() {
+    // the patch
+    if (compiling && !engineAlive) {
+      setPill(statusEl, cm.getValue() !== patch.saved ? 'edited' : 'saved (audio engine is off)', cm.getValue() !== patch.saved ? 'dirty' : 'busy');
+    } else if (compiling) {
+      setPill(statusEl, engineSilent ? 'saved (no answer from audio engine)' : 'compiling…', 'busy');
+    } else if (patch.error) {
+      setPill(statusEl, errorSummary(patch.error), 'error');
+    } else if (patch.uiError) {
+      setPill(statusEl, errorSummary(patch.uiError), 'error');
+    } else if (!engineAlive && cm.getValue() === patch.running) {
+      setPill(statusEl, 'audio engine is off', '');
+    } else if (patch.running === null) {
+      setPill(statusEl, 'waiting for audio engine', '');
+    } else if (cm.getValue() !== patch.running) {
+      setPill(statusEl, 'edited', 'dirty');
+    } else {
+      setPill(statusEl, 'running', 'ok');
+    }
+    // the library: "loaded" means the text here is what the running patch was compiled against
+    if (compiling && libSaving && !engineAlive && cmLib.getValue() !== lib.saved) {
+      setPill(libStatusEl, 'edited', 'dirty');
+    } else if (compiling && libSaving) {
+      setPill(libStatusEl, engineAlive ? 'saving…' : 'saved (audio engine is off)', 'busy');
+    } else if (lib.error) {
+      setPill(libStatusEl, errorSummary(lib.error), 'error');
+    } else if (lib.running === null) {
+      setPill(libStatusEl, '', '');
+    } else if (cmLib.getValue() !== lib.running) {
+      setPill(libStatusEl, 'edited', 'dirty');
+    } else {
+      setPill(libStatusEl, 'loaded', 'ok');   // (read-only is a property, not a state: a tag on the library's name says it)
+    }
+  }
+  // The pill, and the same dot on the file's tab (the pill's text as its tooltip).
+  // The pill's few words, shorter still for a narrow bar; the tooltip keeps the details.
+  function shortStatus(text) {
+    var m = /see line (\d+)/.exec(text || '');
+    if (m) return 'error, line ' + m[1];
+    if (/audio engine is off/.test(text)) return 'engine off';
+    if (/no answer/.test(text)) return 'no answer';
+    if (/^waiting/.test(text)) return 'waiting';
+    return text;
+  }
+  // A screen reader hears a file's state when it changes (running → edited → error…), not
+  // every keystroke: the class is what moves once.
+  var srEl = document.getElementById('srstatus');
+  function setPill(el, text, cls) {
+    if ((el.dataset.cls || '') !== (cls || '') && text && srEl) srEl.textContent = (el === statusEl ? 'Patch: ' : 'Library: ') + text;
+    el.querySelector('.ptext').textContent = text;
+    el.querySelector('.pshort').textContent = shortStatus(text);
+    el.className = 'stat ' + (cls || '') + (text ? '' : ' blank') + (statMenuFor === el ? ' open' : '');
+    el.dataset.cls = cls || '';
+    if (statMenuFor === el) fillStatMenu();
+    var t = document.getElementById(el === statusEl ? 'tabpatch' : 'tablib');
+    var on = t.classList.contains('on');
+    t.className = 'tab ' + (cls || '') + (on ? ' on' : '');
+    t.title = t.getAttribute('data-tip') + (text ? '\n' + text : '');
+    if (el === statusEl && typeof updateTooltip === 'function') updateTooltip();   // its words follow the state
+    if (el === statusEl) {   // the collapsed sheet's handle shows the patch's dot too
+      var x = document.getElementById('expand');
+      x.className = cls || '';
+      x.title = 'Show the code' + (text ? ' (patch: ' + text + ')' : '');
+    }
+  }
+  cm.on('change', updateStatus);
+  cm.on('changes', function () { refreshPatchButton(); });   // the title line may have changed
+  cmLib.on('change', updateStatus);
+
+  function startCompiling() {
+    compiling = true;
+    engineSilent = false;
+    clearTimeout(compileTimer);
+    compileTimer = setTimeout(function () { if (compiling) { engineSilent = true; updateStatus(); } }, 3000);
+    updateStatus();
+  }
+  // mode: 'save' (keep state and knobs) · 'restart' (fresh state, keep knobs)
+  //     · 'reload' (fresh state, knobs at their defaults — as if just loaded)
+  function save(mode) {
+    if (lastSwitch) hideSwitchNotice();
+    lastSwitch = null;   // from here on an error is about the code, not the switch
+    stampLibrary(cm);
+    var code = cm.getValue();
+    patch.saved = code;
+    startCompiling();
+    post({ type: 'save', code: code, reset: mode !== 'save', reload: mode === 'reload' });
+  }
+  // The library defines globals, so saving it always restarts (fresh state,
+  // knobs kept). reload: knobs to their defaults as well.
+  function saveLibrary(reload) {
+    if (libFrozen()) { showToast((libFiles.current ? libFiles.current.name : 'This library') + ' is read-only: Make my own copy to change it.'); return; }
+    var code = cmLib.getValue();
+    lib.saved = code;
+    libSaving = true;
+    startCompiling();
+    post({ type: 'saveLibrary', code: code, reload: !!reload });
+  }
+
+  document.getElementById('run').addEventListener('click', function () { save('save'); });
+  // Save ▾: the ways to save, with the restarts (also in the status chip's menu, and ⇧⌘S / ⌥⇧⌘S)
+  var saveMenuEl = document.getElementById('savemenu'), saveMenuFor = null;
+  var ICON_SAVE = SVG('<path d="M5 12l5 5 9-10"/>');
+  function openSaveMenu(btn, byKey) {
+    closeStatMenu(); closeFileMenu(); closeSaveMenu();
+    var isLib = btn.id === 'libsavemore', stops = !isLib && patch.error ? ' With this error, the sound stops until it\u2019s fixed.' : '';
+    saveMenuEl.innerHTML = isLib
+      ? item('libsave', ICON_SAVE, 'Save', '\u2318S', 'Writes the library and restarts: fresh state, knobs kept.') +
+        item('libreload', ICON_RELOAD, 'Save, restart with default knobs', '\u2325\u21e7\u2318S', 'As if new: fresh state, knobs to their defaults.')
+      : item('save', ICON_SAVE, 'Save', '\u2318S', 'Runs the new code, keeping state and knobs.') +
+        item('restart', ICON_RESTART, 'Save and restart', '\u21e7\u2318S', 'Fresh state, knobs stay.' + stops) +
+        item('reload', ICON_RELOAD, 'Save, restart with default knobs', '\u2325\u21e7\u2318S', 'As if new: fresh state, knobs to their defaults.' + stops);
+    var busy = document.body.classList.contains('chat-busy');
+    Array.prototype.forEach.call(saveMenuEl.querySelectorAll('.mi'), function (b) {
+      var act = b.getAttribute('data-act');
+      if (busy) { b.disabled = true; b.style.opacity = 0.5; b.title = 'Claude is working'; }
+      b.addEventListener('click', function () {
+        closeSaveMenu();
+        if (act === 'libsave' || act === 'libreload') { saveLibrary(act === 'libreload'); cmLib.focus(); }
+        else { save(act); cm.focus(); }
+      });
+    });
+    saveMenuFor = btn; btn.classList.add('open'); btn.setAttribute('aria-expanded', 'true');
+    saveMenuEl.classList.add('show');
+    var r = btn.getBoundingClientRect(), rootR = document.getElementById('root').getBoundingClientRect(), w = saveMenuEl.offsetWidth;
+    saveMenuEl.style.left = Math.max(8, Math.min(r.right - rootR.left - w, rootR.width - w - 8)) + 'px';
+    saveMenuEl.style.top = (r.bottom - rootR.top + 6) + 'px';
+    focusMenu(saveMenuEl, byKey);
+    setTimeout(function () { document.addEventListener('mousedown', saveOutside, true); }, 0);
+  }
+  function closeSaveMenu() {
+    if (!saveMenuFor) return;
+    saveMenuFor.classList.remove('open'); saveMenuFor.setAttribute('aria-expanded', 'false'); saveMenuFor = null;
+    saveMenuEl.classList.remove('show');
+    document.removeEventListener('mousedown', saveOutside, true);
+  }
+  function saveOutside(e) { if (!saveMenuEl.contains(e.target) && !saveMenuFor.contains(e.target)) closeSaveMenu(); }
+  menuKeys(saveMenuEl, function () { var b = saveMenuFor; closeSaveMenu(); if (b) b.focus(); });
+  ['runmore', 'libsavemore'].forEach(function (id) {
+    var b = document.getElementById(id);
+    b.addEventListener('mousedown', function (e) { e.preventDefault(); });   // the editor keeps the keyboard until the menu opens
+    b.addEventListener('click', function (e) { if (saveMenuFor === b) closeSaveMenu(); else openSaveMenu(b, e.detail === 0); });
+  });
+  document.getElementById('libsave').addEventListener('click', function () { saveLibrary(false); });
+  document.getElementById('libcopy').addEventListener('click', function () { copyLibrary(); });
+  // One handler for ⌘S / Ctrl-S (CodeMirror lets the event bubble when it has
+  // no binding of its own): it saves the tab that's showing. Patch: ⇧ restart,
+  // ⌥⇧ reload. Library: a restart anyway; ⌥⇧ also puts knobs at their defaults.
+  document.addEventListener('keydown', function (e) {
+    if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S' || e.code === 'KeyS')) {
+      e.preventDefault();
+      if (tab === 'chat') return;   // nothing to save from the help tab
+      if (activeCm === cmLib) saveLibrary(e.altKey && e.shiftKey);
+      else save(e.altKey && e.shiftKey ? 'reload' : e.shiftKey ? 'restart' : 'save');
+    }
+  });
+
+  // ⌘A in a plain text field (the search dialog, the chat composer): the host's Edit menu
+  // would normally send selectAll:, but its shortcuts are ours while the editor has the
+  // keyboard (UPWebView), and WebKit only hands the page the key. CodeMirror binds ⌘A
+  // itself; the fields need it done here.
+  document.addEventListener('keydown', function (e) {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || !(e.key === 'a' || e.key === 'A')) return;
+    var t = e.target;
+    if (!t || !(t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+    if (t.closest('.CodeMirror') && !t.closest('.CodeMirror-dialog')) return;   // the editor's own input: CodeMirror's ⌘A
+    e.preventDefault(); e.stopPropagation();
+    t.select();
+  }, true);
+
+  // No drag-and-drop of selected text anywhere in the page. We live in the host's window
+  // through a remote-view bridge, where a drag session started by WebKit (dragging a
+  // selection out of the composer or an editor) may never see its end — and AppKit then
+  // keeps routing keys to the dead drag. Typing died twice right after a selection drag.
+  document.addEventListener('dragstart', function (e) { e.preventDefault(); }, true);
+  // A file dropped on the window would replace the page with it, losing unsaved edits.
+  // Nothing on the page takes files (import will be a native drop on the view).
+  document.addEventListener('dragover', function (e) { e.dataTransfer.dropEffect = 'none'; e.preventDefault(); });
+  document.addEventListener('drop', function (e) { e.preventDefault(); });
+  // A heartbeat for the keyboard diagnostics in UPWebView: the page saw a key.
+  var lastKeySeen = 0;
+  document.addEventListener('keydown', function () {
+    var now = Date.now();
+    if (now - lastKeySeen > 2000) { lastKeySeen = now; post({ type: 'keySeen' }); }
+  }, true);
+
+  // Keyboard-focus indicator + recovery. In Logic, focus can end up stranded
+  // between the host and the plug-in's remote view; make it visible, and grab
+  // the editor's focus on any click in the page.
+  // The window losing focus to the host is normal (the user is playing in the DAW), so it says
+  // nothing then: only when a click in the page left the page without the keyboard.
+  var clickedAt = -1e9;
+  function updateFocusIndicator() {
+    if (document.hasFocus()) clickedAt = -1e9;
+    document.body.classList.toggle('nofocus', !document.hasFocus() && Date.now() - clickedAt < 15000);
+  }
+  document.addEventListener('mousedown', function () { clickedAt = Date.now(); setTimeout(updateFocusIndicator, 400); }, true);
+  window.addEventListener('focus', updateFocusIndicator);
+  window.addEventListener('blur', updateFocusIndicator);
+  setInterval(updateFocusIndicator, 500);
+  document.getElementById('editor').addEventListener('mousedown', function () {
+    setTimeout(function () { cm.focus(); }, 0);
+  });
+  document.getElementById('libeditor').addEventListener('mousedown', function () {
+    setTimeout(function () { cmLib.focus(); }, 0);
+  });
+
+  // A <select> is as wide as its longest option; the composer's menus are as wide as the one
+  // showing, so they take only the room they need.
+  var measureCtx = document.createElement('canvas').getContext('2d');
+  function fitSelect(sel) {
+    var o = sel.options[sel.selectedIndex], cs = getComputedStyle(sel);
+    if (!o) return;
+    measureCtx.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+    var pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) * 2;
+    sel.style.width = Math.ceil(measureCtx.measureText(o.textContent).width + pad + 2) + 'px';
+  }
+  window.__fitSelect = fitSelect;
+  ['chatmodel', 'chateffort'].forEach(function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener('change', function () { setTimeout(function () { fitSelect(el); }, 0); });   // after the menu's own handler, which may put the value back
+    new MutationObserver(function () { fitSelect(el); }).observe(el, { childList: true, subtree: true });
+  });
+
+  // ---- the file menus (patch, library): a button showing the file, and #filemenu ----
+  // "New …" comes first, where it can't be missed; then the files, each of your own with a ×
+  // that deletes it (after an inline confirm: native moves it into history/, so a new file of
+  // the same name finds it under Versions…); then the examples; then Versions… / Unlink.
+  var fileMenuEl = document.getElementById('filemenu');
+  var fileMenuFor = null;
+  var ICON_NEW = SVG('<path d="M12 5v14M5 12h14"/>');
+  var NEW_KINDS = [   // the starting points (Resources/new-patch-<kind>.js); `needs`: what the component must have
+    { kind: 'sound', label: 'Sound', about: 'Plays by itself, no MIDI: a slowly moving drone to start from.',
+      icon: SVG('<path d="M2 12c2.5-6 4.5-6 7 0s4.5 6 7 0 3.5-4 6-2"/>') },
+    { kind: 'synth', label: 'Synth', about: 'Plays notes from MIDI: a polyphonic synth to start from.', needs: 'midi',
+      icon: SVG('<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 6v7M12 6v7M16 6v7"/>') },
+    { kind: 'effect', label: 'Effect', about: 'Changes the audio coming in: a filter to start from.', needs: 'audio',
+      icon: SVG('<path d="M2 12h4M18 12h4"/><rect x="6" y="7" width="12" height="10" rx="2.5"/><path d="M9 12h6"/>') },
+  ];
+  var NEW_MISSING = {
+    midi: 'Needs MIDI, which the host doesn’t send to the audio-effect version. Make it in the instrument or the MIDI + audio version.',
+    audio: 'Needs audio coming in, and the instrument has none. Make it in the audio-effect or the MIDI + audio version.',
+  };
+  var ICON_SAVEFILE = SVG('<path d="M6 3h9l4 4v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M8 3v5h7V3"/><path d="M8 21v-6h8v6"/>');
+  var ICON_VERSIONS = SVG('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>');
+  var ICON_UNLINK = SVG('<path d="M9 15l-2 2a3 3 0 0 1-4-4l3-3a3 3 0 0 1 4 0"/><path d="M15 9l2-2a3 3 0 0 1 4 4l-3 3a3 3 0 0 1-4 0"/><path d="M4 4l16 16"/>');
+  var ICON_X = '<svg class="i" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+  // items: { head } | { sep } | { note } | { label, sub, icon, cls, checked, title, pick, keep (the menu stays open), expanded, del: { what, file } }
+  function fillFileMenu(items) {
+    fileMenuEl.innerHTML = '';
+    items.forEach(function (it) {
+      var el;
+      if (it.sep) { el = document.createElement('hr'); }
+      else if (it.head) { el = document.createElement('div'); el.className = 'mh2'; el.textContent = it.head; if (it.title) el.title = it.title; }
+      else if (it.note) { el = document.createElement('div'); el.className = 'mnote'; el.textContent = it.note; }
+      else if (it.kinds) { el = newKindsRow(it); }
+      else {
+        var b = document.createElement('button'); b.className = 'mi' + (it.cls ? ' ' + it.cls : ''); b.setAttribute('role', 'menuitem');
+        b.innerHTML = (it.checked || !it.icon ? '<span class="ck">' + (it.checked ? '✓' : '') + '</span>' : it.icon)   // the check wins over an icon
+          + '<span class="t"></span><kbd></kbd>' + (it.sub ? '<span class="d"></span>' : '');
+        b.querySelector('.t').textContent = it.label;
+        if (it.sub) b.querySelector('.d').textContent = it.sub;
+        if (it.title) b.title = it.title;
+        b.addEventListener('click', function () { if (!it.keep) closeFileMenu(); it.pick(); });
+        if (it.expanded != null) b.setAttribute('aria-expanded', it.expanded ? 'true' : 'false');
+        el = b;
+        if (it.del) {
+          el = document.createElement('div'); el.className = 'mrow'; el.appendChild(b);
+          var x = document.createElement('button'); x.className = 'mx'; x.title = 'Delete ' + it.del.file; x.innerHTML = ICON_X;
+          x.addEventListener('click', function (e) { e.stopPropagation(); confirmDelete(el, it.del); });
+          el.appendChild(x);
+        }
+      }
+      fileMenuEl.appendChild(el);
+    });
+  }
+  // "+ New  [Synth] [Sound] [Effect]", and under it what the pointed-at one makes (or why it
+  // can't be made here)
+  function newKindsRow(it) {
+    var el = document.createElement('div'); el.className = 'mnew';
+    el.innerHTML = '<div class="nrow"><span class="nl">' + ICON_NEW + 'New</span></div><div class="nd"></div>';
+    var row = el.querySelector('.nrow'), nd = el.querySelector('.nd');
+    function say(t) { nd.textContent = t; }
+    say(it.about);
+    it.kinds.forEach(function (k) {
+      var b = document.createElement('button'); b.className = 'mi kind'; b.setAttribute('role', 'menuitem');
+      b.innerHTML = k.icon + '<span></span>'; b.querySelector('span').textContent = k.label;
+      if (k.missing) { b.disabled = true; b.setAttribute('aria-disabled', 'true'); }
+      b.title = k.missing || k.about;
+      var tell = function () { say(k.missing || k.about); };
+      b.addEventListener('mouseenter', tell); b.addEventListener('focus', tell);
+      b.addEventListener('mouseleave', function () { if (document.activeElement !== b) say(it.about); });
+      b.addEventListener('click', function () { closeFileMenu(); k.pick(); });
+      row.appendChild(b);
+    });
+    // a disabled button gets no mouseenter in some engines: explain from the row instead
+    row.addEventListener('mousemove', function (e) {
+      it.kinds.forEach(function (k, i) { var b = row.querySelectorAll('.kind')[i], r = b.getBoundingClientRect();
+        if (k.missing && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) say(k.missing); });
+    });
+    return el;
+  }
+  function confirmDelete(row, del) {
+    row.innerHTML = '';
+    var c = document.createElement('div'); c.className = 'mconfirm';
+    c.innerHTML = '<div>Delete <b></b>?</div><div class="sub"></div><div class="row"><button class="btn danger">Delete</button><button class="btn ghost">Cancel</button></div>';
+    c.querySelector('b').textContent = del.file;
+    c.querySelector('.sub').textContent = del.what === 'library'
+      ? 'Its folder moves to backups/deleted libraries/. Patches that use it run the default library until it\u2019s back.'
+      : 'It moves to history/' + del.stem + '/; a new ' + del.what + ' with this name finds it under Versions…';
+    c.querySelector('.danger').addEventListener('click', function () { closeFileMenu(); post(del.what === 'library' ? { type: 'deleteLibrary', id: del.id } : { type: 'deletePatch', name: del.file }); });
+    c.querySelector('.ghost').addEventListener('click', function () { refillFileMenu(); });
+    row.appendChild(c);
+    c.querySelector('.danger').focus();
+  }
+  function refillFileMenu() {
+    if (!fileMenuFor) return;
+    fillFileMenu(fileMenuFor === fileEl ? patchMenuItems() : libraryMenuItems());
+    if (fileMenuEl.classList.contains('show')) placeFileMenu(fileMenuFor.getBoundingClientRect(), document.getElementById('root').getBoundingClientRect());   // the folder changed while it was open
+  }
+  function openFileMenu(btn, byKey) {
+    closeStatMenu(); closeSaveMenu();
+    fileMenuFor = btn; btn.classList.add('open'); btn.setAttribute('aria-expanded', 'true');
+    refillFileMenu();
+    fileMenuEl.classList.add('show');
+    var r = btn.getBoundingClientRect(), rootR = document.getElementById('root').getBoundingClientRect();
+    fileMenuEl.style.left = Math.max(8, Math.min(r.left - rootR.left, rootR.width - fileMenuEl.offsetWidth - 8)) + 'px';
+    placeFileMenu(r, rootR);
+    // From the keyboard, the first item takes focus; from a click, the menu itself (↓ still
+    // walks the items), so nothing looks pre-chosen.
+    var first = fileMenuEl.querySelector('.mi:not([disabled])');
+    if (byKey && first) first.focus(); else fileMenuEl.focus();
+    setTimeout(function () { document.addEventListener('mousedown', fileOutside, true); }, 0);
+  }
+  // Below the button, as tall as the room under it; when the list is longer than that and
+  // there's more room above (the sheet pulled low, a short window), above the button instead.
+  // Either way it scrolls inside the window rather than running off its edge.
+  function placeFileMenu(r, rootR) {
+    fileMenuEl.style.maxHeight = 'none';
+    var want = fileMenuEl.scrollHeight + 2;
+    var below = rootR.bottom - r.bottom - 12, above = r.top - rootR.top - 12;
+    var up = want > below && above > below;
+    var h = Math.max(120, Math.min(want, up ? above : below));
+    fileMenuEl.style.maxHeight = h + 'px';
+    fileMenuEl.style.top = (up ? r.top - rootR.top - 4 - Math.min(want, h) : r.bottom - rootR.top + 4) + 'px';
+    fileMenuMore();
+  }
+  function fileMenuMore() { fileMenuEl.classList.toggle('more', fileMenuEl.scrollTop + fileMenuEl.clientHeight < fileMenuEl.scrollHeight - 4); }
+  fileMenuEl.addEventListener('scroll', fileMenuMore, { passive: true });
+  // The examples: the patch's file menu, scrolled to them (the help tab's Examples).
+  function openExamples(byKey) {
+    if (tab !== 'patch') showTab('patch');
+    closeFileMenu(); openFileMenu(fileEl, byKey);
+    var head = Array.prototype.filter.call(fileMenuEl.querySelectorAll('.mh2'), function (h) { return /^Examples/.test(h.textContent); })[0];
+    if (head) {
+      fileMenuEl.scrollTop = head.offsetTop - 4; fileMenuMore();
+      var first = head.nextElementSibling;
+      while (first && !(first.classList.contains('mi') && !first.disabled)) first = first.nextElementSibling;
+      if (byKey && first) first.focus();
+    }
+  }
+  window.__openExamples = openExamples;
+  function closeFileMenu() {
+    if (!fileMenuFor) return;
+    fileMenuFor.classList.remove('open'); fileMenuFor.setAttribute('aria-expanded', 'false'); fileMenuFor = null;
+    fileMenuEl.classList.remove('show');
+    document.removeEventListener('mousedown', fileOutside, true);
+  }
+  function fileOutside(e) { if (!fileMenuEl.contains(e.target) && !fileMenuFor.contains(e.target)) closeFileMenu(); }
+  fileMenuEl.addEventListener('keydown', function (e) {   // ↑/↓ between items, Esc closes
+    var items = Array.prototype.slice.call(fileMenuEl.querySelectorAll('.mi:not([disabled]), .mconfirm .btn')), i = items.indexOf(document.activeElement);
+    var step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+    if (step) { e.preventDefault(); var n = items[(i + step + items.length) % items.length]; if (n) n.focus(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeFileMenu(); activeCm.focus(); }
+    e.stopPropagation();
+  });
+  function setFileButton(btn, text, linked, title) {
+    btn.querySelector('.ftext').textContent = text;
+    btn.classList.toggle('linked', linked);
+    btn.title = title;
+  }
+
+  // ---- the patch menu: new, your patches, the examples ----
+  // Examples come from native: examples/ in the user's folder, file name order, titled by
+  // their first comment line. examplesLinked (Debug builds) links them like files.
+  var fileEl = document.getElementById('file');
+  var newNameEl = document.getElementById('newname');
+  var patchFiles = { files: [], linked: null, folder: null };
+  var openExampleGroups = {};   // library id → open (another library's examples, in the patch menu)
+  var ICON_CHEVRON = SVG('<path d="M9 6l6 6-6 6"/>');
+  function switchingPatch() { if (window.__uiFit) window.__uiFit(); }   // another patch: its UI panel fits itself
+  // An example in the menu: the kind's icon (as + New draws it, from what its code needs) and,
+  // when this instance can't feed it (the Sampler in the instrument), a word saying which
+  // version of the plug-in can. It still opens: reading it is useful too.
+  var KIND_ICON = { '': NEW_KINDS[0].icon, midi: NEW_KINDS[1].icon, audio: NEW_KINDS[2].icon,
+                    'midi audio': SVG('<path d="M2 15h3M19 15h3"/><rect x="5" y="9" width="14" height="10" rx="2"/><path d="M9 9V4M15 9V4"/>') };
+  function exampleLook(e, p, has) {
+    var needs = e.needs || '', missing = needs.split(' ').filter(function (n) { return n && !has[n]; });
+    var where = needs === 'midi audio' ? 'the MIDI + audio version' : needs === 'midi' ? 'the instrument or the MIDI + audio version' : 'the audio-effect or the MIDI + audio version';
+    return { icon: KIND_ICON[needs] || KIND_ICON[''], cls: missing.length ? ' unfit' : '',
+             sub: missing.length ? 'silent here: plays in ' + where : '',
+             tip: missing.length ? '\n' + (missing.indexOf('midi') >= 0 ? 'Needs MIDI' : 'Needs audio coming in') + (missing.length > 1 ? ' and audio coming in' : '') + ', which this version of the plug-in doesn\u2019t get. It opens, but plays in ' + where + '.' : '' };
+  }
+  function patchMenuItems() {
+    var p = patchFiles, items = [];
+    if (!p.folder) return [{ note: 'No patches folder (~/Music/Universal Plug-In/ isn’t available).' }];
+    var has = { midi: p.component !== 'aufx', audio: p.component !== 'aumu' };
+    var starters = p.starters || {}, libName = libFiles.current ? libFiles.current.name : 'this library';
+    if (!p.linked) items.push({ label: 'Save to a file\u2026', sub: 'this code as a patch in patches/, saved there from now on', icon: ICON_SAVEFILE, cls: 'new',
+      pick: function () {
+        patchNameMode = 'save';
+        showNewName(newNameEl, 'File name, then \u23ce');
+        newNameEl.value = (patchTitle() || '').replace(/[^A-Za-z0-9 _.-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+        newNameEl.select();
+      } });
+    if (!p.linked) items.push({ sep: true });
+    items.push({ about: 'A new patch in patches/, from ' + libName + '\u2019s starters: pick what it is, then name it.', kinds: NEW_KINDS.map(function (k) {
+      var noStarter = starters[k.kind] === false ? libName + ' has no ' + k.label.toLowerCase() + ' starter (new-' + k.kind + '.js in its folder).' : '';
+      return { label: k.label, icon: k.icon, about: k.about, missing: k.needs && !has[k.needs] ? NEW_MISSING[k.needs] : noStarter,
+               pick: function () { newKind = k.kind; patchNameMode = 'new'; showNewName(newNameEl, k.label + ' name, then \u23ce'); } };
+    }) });
+    items.push({ sep: true }, { head: 'Patches', title: p.folder + '/patches' });
+    if (!(p.files || []).length) items.push({ note: 'None yet.' });
+    (p.files || []).forEach(function (f) {
+      items.push({ label: f, checked: f === p.linked, pick: function () { if (f !== p.linked) { switchingPatch(); post({ type: 'linkPatch', name: f }); } },
+                   del: { what: 'patch', file: f, stem: f.replace(/\.js$/, '') } });
+    });
+    // Examples belong to libraries. This library's come first; every other library's follow,
+    // each a row that opens in place, so switching libraries never hides the examples. Picking
+    // one of those switches the patch to its library (the example is written for it).
+    var others = p.otherExamples || [], mine = p.examples || [];
+    items.push({ sep: true }, { head: (p.examplesLinked ? 'Examples (linked: Save writes the example)' : 'Examples') + (libFiles.current ? ' \u00b7 ' + libName : '') });
+    if (!mine.length) items.push({ note: libName + ' has none' + (others.length ? '. These come with other libraries; one you open runs with its library:' : ' (its examples/ folder).') });
+    var shown = !p.linked ? patchTitle() : '';   // an example loaded here: unlinked, titled as listed
+    mine.forEach(function (e) {
+      var path = 'examples/' + e.name, ex = exampleLook(e, p, has);
+      items.push({ label: e.title, title: e.title + ' \u2014 ' + path + ex.tip, icon: ex.icon, cls: ex.cls, sub: ex.sub,
+                   checked: p.examplesLinked ? p.linked === path : shown === e.title,
+                   pick: function () { switchingPatch(); post(p.examplesLinked ? { type: 'linkPatch', name: path } : { type: 'loadExample', name: e.name }); } });
+    });
+    others.forEach(function (g, i) {
+      var open = openExampleGroups[g.id] != null ? openExampleGroups[g.id] : !mine.length && i === 0;
+      items.push({ label: g.name, cls: 'group' + (open ? ' open' : ''), icon: ICON_CHEVRON, keep: true, expanded: open,
+                   sub: g.examples.length + ' example' + (g.examples.length === 1 ? '' : 's') + (mine.length ? ' \u00b7 opening one switches to ' + g.name : ''),
+                   pick: function () { openExampleGroups[g.id] = !open; refillFileMenu(); var b = fileMenuEl.querySelectorAll('.mi.group')[i]; if (b) b.focus(); } });
+      if (open) g.examples.forEach(function (e) {
+        var ex = exampleLook(e, p, has);
+        items.push({ label: e.title, cls: 'inset' + ex.cls, icon: ex.icon, sub: ex.sub, title: e.title + ' \u2014 ' + g.name + ': examples/' + e.name + ex.tip,
+                     pick: function () { switchingPatch(); post({ type: 'loadExample', name: e.name, library: g.id }); } });
+      });
+    });
+    if (p.linked) {
+      items.push({ sep: true });
+      items.push({ label: 'Versions of ' + p.linked.replace(/^examples\//, '') + '…', icon: ICON_VERSIONS, pick: function () { post({ type: 'chatVersions', file: 'patch' }); } });
+      items.push({ label: 'Unlink', sub: 'keep the code here; Save stops writing the file', icon: ICON_UNLINK, pick: function () { post({ type: 'unlinkPatch' }); } });
+    }
+    return items;
+  }
+  // The patch's title: its first line (after the @library line) when that is a comment, up to " — " (as the examples are
+  // titled), so a patch that isn't in a file (a loaded example, an old project) still says what it is.
+  function patchTitle() {
+    for (var i = 0; i <= Math.min(cm.lastLine(), 5); i++) {
+      var t = cm.getLine(i).trim();
+      if (!t || /^\/\/\s*@library:/.test(t)) continue;
+      if (!/^\/\//.test(t)) return '';
+      t = t.slice(2).trim().split(' \u2014 ')[0].replace(/\.$/, '').trim();
+      return t.charAt(0) === '@' ? '' : t;
+    }
+    return '';
+  }
+  function refreshPatchButton() {
+    var p = patchFiles, ex = (p.examples || []).filter(function (e) { return 'examples/' + e.name === p.linked; })[0];
+    var title = !p.linked && p.folder ? patchTitle() : '';
+    setFileButton(fileEl, !p.folder ? 'no patches folder' : ex ? ex.title : p.linked || title || 'untitled', !!p.linked,
+      p.folder ? 'The patch: ' + (p.linked ? p.folder + '/' + (ex ? p.linked : 'patches/' + p.linked) + '. Save writes it; edit it externally and it reloads here.' : (title ? '\u201c' + title + '\u201d ' : 'The code ') + 'lives in this project only, not in a file. Save to a file\u2026 (this menu) keeps it in patches/, where you can open it from any project.') : '');
+    fileEl.classList.toggle('titled', !p.linked && !!p.folder);   // unlinked, titled or not: "in this project only"
+    fileEl.classList.toggle('untitled', !p.linked && !!p.folder && !title);
+  }
+  window.__setPatchFiles = function (json) {
+    try { patchFiles = JSON.parse(json); } catch (e) { return; }
+    refreshPatchButton();
+    if (fileMenuFor === fileEl) refillFileMenu();
+  };
+  fileEl.addEventListener('mousedown', function (e) { e.preventDefault(); });   // the editor keeps the keyboard until the menu opens
+  fileEl.addEventListener('click', function (e) { if (fileMenuFor === fileEl) closeFileMenu(); else { closeFileMenu(); openFileMenu(fileEl, e.detail === 0); } });
+  // A "name, then Enter" input that appears next to a menu.
+  function wireNewName(inputEl, editor, onName) {
+    inputEl.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        var name = inputEl.value.trim();
+        if (name) onName(name);
+        inputEl.style.display = 'none';
+        editor.focus();
+      } else if (e.key === 'Escape') {
+        inputEl.style.display = 'none';
+        editor.focus();
+      }
+      e.stopPropagation();
+    });
+    inputEl.addEventListener('blur', function () { inputEl.style.display = 'none'; });
+  }
+  function showNewName(inputEl, placeholder) {
+    if (placeholder) inputEl.placeholder = placeholder;
+    inputEl.style.display = 'inline-block'; inputEl.value = ''; inputEl.focus();
+    inputEl.title = 'Return makes it; Esc, or a click anywhere else, cancels';
+  }
+  // New patch: native writes the starting point (new-patch-<kind>.js) to patches/<name>.js
+  // and switches to it.
+  var newKind = 'synth';
+  var patchNameMode = 'new';   // what the name field is for: a 'new' patch from a starter, or 'save' this code to a file
+  wireNewName(newNameEl, cm, function (name) {
+    if (patchNameMode === 'save') {   // like ⌘S (the code runs, state kept), and the code lands in patches/<name>.js
+      stampLibrary(cm); var code = cm.getValue(); patch.saved = code; startCompiling();
+      post({ type: 'savePatchToFile', name: name, code: code }); return;
+    }
+    switchingPatch(); post({ type: 'newPatch', name: name, kind: newKind });
+  });
+
+  // ---- the library menu: new, the libraries (yours, the default, received), this one's actions ----
+  var libFileEl = document.getElementById('libfile');
+  var libNewNameEl = document.getElementById('libnewname');
+  var libNameMode = 'new';   // what the name field is for: 'new' library or 'rename' this one
+  var ICON_COPY = SVG('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>');
+  var ICON_RENAME = SVG('<path d="M4 20h4L19 9l-4-4L4 16v4z"/>');
+  var ICON_FINDER = SVG('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>');
+  function pickLibrary(id) {
+    var from = libFiles.current, to = (libFiles.libraries || []).filter(function (l) { return l.id === id; })[0];
+    lastSwitch = from && to ? { from: from, to: to, lost: namesLost(to) } : null;   // for the error widget, until the next save
+    switchedFrom = from; stampOnLibraryChange = true; post({ type: 'selectLibrary', id: id });
+  }
+  function copyLibrary() {
+    var c = libFiles.current; if (!c) return;
+    switchedFrom = c; stampOnLibraryChange = true;
+    post({ type: 'copyLibrary', name: (c.name.length > 53 ? c.name.slice(0, 53) : c.name) + ' (copy)' });
+  }
+  // What the patch would lose by switching to `lib`: names it uses that the current library
+  // declares and `lib` doesn't (native lists each library's top-level names). A rough read —
+  // comments and strings are dropped first; the patch's own declarations don't count.
+  function namesLost(lib) {
+    var cur = (libFiles.libraries || []).filter(function (l) { return libFiles.current && l.id === libFiles.current.id; })[0];
+    if (!cur || !cur.names || !lib.names) return [];
+    var has = {}, mine = {}, lost = [], seen = {};
+    lib.names.forEach(function (n) { has[n] = 1; });
+    var code = cm.getValue().replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/.*$/gm, ' ').replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, ' ');
+    code.replace(/\b(?:class|const|let|var|function)\s+([A-Za-z_$][\w$]*)/g, function (_, n) { mine[n] = 1; });
+    var used = {}; code.replace(/(^|[^.\w$])([A-Za-z_$][\w$]*)/g, function (_, pre, n) { used[n] = 1; });   // not after a dot: x.mul() is a method (no lookbehind: macOS 12's WebKit)
+    cur.names.forEach(function (n) { if (used[n] && !has[n] && !mine[n] && !seen[n]) { seen[n] = 1; lost.push(n); } });
+    return lost;
+  }
+  function lostText(lost) {
+    if (!lost.length) return '';
+    var shown = lost.slice(0, 2).join(', ') + (lost.length > 2 ? ' and ' + (lost.length - 2) + ' more' : '');
+    return 'this patch uses ' + shown + ', not in it';
+  }
+  function libraryMenuItems() {
+    var l = libFiles, c = l.current, items = [];
+    if (!l.folder) return [{ note: 'No library folder (~/Music/Universal Plug-In/ isn\u2019t available).' }];
+    items.push({ label: 'New library\u2026', sub: 'an empty one of yours: name it', icon: ICON_NEW, cls: 'new',
+                 pick: function () { libNameMode = 'new'; showNewName(libNewNameEl, 'Library name, then \u23ce'); } });
+    items.push({ sep: true }, { head: 'Libraries', title: l.folder + '/libraries (yours) and ' + l.folder + '/library-versions (read-only)' },
+               { note: 'Switching restarts this patch: its state starts fresh and held notes stop; knobs keep their values.' });
+    (l.libraries || []).forEach(function (lib) {
+      var on = c && c.id === lib.id;
+      var sub = lib.yours ? 'yours' : lib.id === 'default' ? 'built in \u00b7 read-only' : 'received \u00b7 read-only';
+      if (on && !c.yours && c.fp) sub += ' \u00b7 version ' + c.fp;
+      var lost = on ? [] : namesLost(lib);
+      if (lost.length) sub += ' \u00b7 ' + lostText(lost);
+      items.push({ label: lib.name, sub: sub, checked: on, cls: lost.length ? 'unfit' : '', pick: function () { if (!on) pickLibrary(lib.id); },
+                   title: lost.length ? 'Switching is allowed, but the patch will stop working until you change it: it uses ' + lost.join(', ') + ', which ' + lib.name + ' doesn\u2019t define.' : '',
+                   del: lib.yours ? { what: 'library', file: lib.name, id: lib.id } : null });
+    });
+    if (c) {
+      items.push({ sep: true });
+      items.push({ label: 'Make my own copy', sub: 'a library of yours with these files; this patch uses it', icon: ICON_COPY, pick: copyLibrary });
+      if (c.yours) items.push({ label: 'Rename\u2026', icon: ICON_RENAME, pick: function () {
+        libNameMode = 'rename'; showNewName(libNewNameEl, 'New name, then \u23ce'); libNewNameEl.value = c.name; libNewNameEl.select(); } });
+      items.push({ label: 'Show in Finder', sub: 'its folder: library.js, the starters, examples/', icon: ICON_FINDER, pick: function () { post({ type: 'revealLibrary' }); } });
+      if (c.editable) items.push({ label: 'Versions of library.js\u2026', icon: ICON_VERSIONS, pick: function () { post({ type: 'chatVersions', file: 'library' }); } });
+    }
+    return items;
+  }
+  window.__setLibraryFiles = function (json) {
+    try { libFiles = JSON.parse(json); } catch (e) { return; }
+    var l = libFiles, c = l.current;
+    setFileButton(libFileEl, !l.folder ? 'no library folder' : c ? c.name : 'no library', !!c,
+      l.folder && c ? libraryAbout() + ' Its folder: ' + (c.yours ? 'libraries/' + c.id : 'library-versions/' + c.id + '/' + c.fp) + '.' : '');
+    document.getElementById('root').classList.toggle('lib-frozen', libFrozen());
+    cmLib.setOption('readOnly', libFrozen());
+    if (fileMenuFor === libFileEl) refillFileMenu();
+    if (fileMenuFor === fileEl) refillFileMenu();   // New's starters and the examples are the library's
+    if (stampOnLibraryChange) {   // the menu was used: the patch's stamp follows it, as an edit
+      stampOnLibraryChange = false;
+      if (patch.saved !== null) stampLibrary(cm);
+      if (switchedFrom && c && switchedFrom.id !== c.id) showSwitchNotice(switchedFrom, c);
+    }
+    switchedFrom = null;
+    updateStatus();
+    updateTooltip();
+  };
+  libFileEl.addEventListener('mousedown', function (e) { e.preventDefault(); });
+  libFileEl.addEventListener('click', function (e) { if (fileMenuFor === libFileEl) closeFileMenu(); else { closeFileMenu(); openFileMenu(libFileEl, e.detail === 0); } });
+  wireNewName(libNewNameEl, cmLib, function (name) {
+    if (libNameMode === 'rename') { if (libFiles.current) post({ type: 'renameLibrary', id: libFiles.current.id, name: name }); return; }
+    switchedFrom = libFiles.current; stampOnLibraryChange = true; post({ type: 'newLibrary', name: name });
+  });
+  // What a switch did, with the way back: the menu's note says it before, this says it after.
+  var switchedFrom = null, lastSwitch = null, noticeEl = document.getElementById('notice'), noticeTimer = null, noticeTab = null;
+  // The notice: a sentence (a name in bold) and one button, for 6 s (held while hovered).
+  // forTab: the tab the notice is about (it goes when another one shows); none = any tab.
+  function showNotice(before, name, after, label, title, act, forTab) {
+    noticeTab = forTab || null;
+    var t = noticeEl.querySelector('.nt'), btn = noticeEl.querySelector('.btn');
+    t.textContent = '';
+    var b = document.createElement('b'); b.textContent = name;
+    t.append(before, b, after);
+    btn.textContent = label; btn.title = title;
+    btn.onclick = function () { hideSwitchNotice(); act(); };
+    noticeEl.classList.add('show');
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(hideSwitchNotice, 6000);
+  }
+  function showSwitchNotice(from, to) {
+    showNotice('Now on ', to.name, ': restarted, knobs kept.', 'Switch back', 'Back to ' + from.name + ' (restarts again)', function () { pickLibrary(from.id); });
+  }
+  // Typing in a read-only library: say why nothing happens, with the way to an editable one.
+  cmLib.on('keydown', function (editor, e) {
+    if (!libFrozen() || e.metaKey || e.ctrlKey || noticeEl.classList.contains('show')) return;
+    if (e.key.length !== 1 && !/^(Backspace|Delete|Enter|Tab)$/.test(e.key)) return;   // moving around is fine
+    var c = libFiles.current;
+    showNotice('', c ? c.name : 'This library', c && c.id === 'default' ? ' is built in and read-only.' : ' is read-only.',
+               'Make my own copy', 'A library of yours with the same files, which this patch then uses', copyLibrary, 'lib');
+  });
+  function hideSwitchNotice() { clearTimeout(noticeTimer); noticeEl.classList.remove('show'); }
+  noticeEl.addEventListener('mouseenter', function () { clearTimeout(noticeTimer); });
+  noticeEl.addEventListener('mouseleave', function () { noticeTimer = setTimeout(hideSwitchNotice, 2500); });
+
+  // ---- the library stamp: `// @library: <id> [<fp>] (<name>)` in the patch's leading comments ----
+  // Every patch names its library: your own by id (followed), a frozen one by id and
+  // fingerprint (pinned). Native gives the line (`libFiles.stamp`); the page keeps it right in
+  // the editor (so editor, file and engine hold the same text) before every write of the
+  // patch — ⌘S, Claude's writes — and when the library menu changes; native reads it when a
+  // patch loads (link, external edit, project restore). A linked example (Debug) is the
+  // library's own and names none.
+  var STAMP_RE = /^\s*\/\/\s*@library:/;
+  var stampOnLibraryChange = false;
+  // The line is the patch's first line: the editor shows the library before anything else,
+  // and the comment the patch starts with reads in one piece. An existing one elsewhere in
+  // the leading lines is moved there. One undoable edit.
+  // UPLibraries +source:withStampLine: does the same natively.
+  function stampLibrary(editor) {
+    var line = libFiles.stamp;
+    if (!libFiles.folder || !line) return;               // no library folder: nothing to name
+    if (editor === cm && /^examples\//.test(patchFiles.linked || '')) return;
+    var lines = editor.getValue().split('\n'), at = -1;
+    for (var i = 0; i < lines.length; i++) {            // the leading lines: blank, or // comments
+      if (!/^\s*(\/\/|$)/.test(lines[i])) break;
+      if (STAMP_RE.test(lines[i])) { at = i; break; }
+    }
+    if (at === 0) {                                     // in place: refresh it
+      if (lines[at] !== line) editor.replaceRange(line, { line: at, ch: 0 }, { line: at, ch: lines[at].length }, 'stamp');
+      return;
+    }
+    // A patch that had no line gets one, and every line under it moves down: say so once,
+    // so "line 31" in a log from before still makes sense.
+    if (at < 0 && editor === cm) showToast('Line 1 added: the library this patch runs with (the lines below moved down one)');
+    editor.operation(function () {
+      if (at >= 0) {
+        if (at + 1 < editor.lineCount()) editor.replaceRange('', { line: at, ch: 0 }, { line: at + 1, ch: 0 }, 'stamp');
+        else editor.replaceRange('', { line: at - 1, ch: editor.getLine(at - 1).length }, { line: at, ch: lines[at].length }, 'stamp');
+      }
+      editor.replaceRange(line + '\n', { line: 0, ch: 0 }, null, 'stamp');
+    });
+  }
+  window.__stampLibrary = stampLibrary;   // chat.js stamps Claude's writes the same way
+
+  // In the patch editor the line reads as what it means: a chip naming the library, which
+  // opens the library menu. The text is still there (in the file, copied with a selection,
+  // counted in line numbers); the chip is atomic, so the caret steps over it.
+  var stampMark = null;
+  function markStamp() {
+    var at = -1;
+    for (var i = 0; i < cm.lineCount(); i++) {
+      var l = cm.getLine(i);
+      if (!/^\s*(\/\/|$)/.test(l)) break;
+      if (STAMP_RE.test(l)) { at = i; break; }
+    }
+    var found = stampMark && stampMark.find();
+    if (found && at >= 0 && found.from.line === at && found.from.ch === 0 && found.to.ch === cm.getLine(at).length && stampMark.text === cm.getLine(at)) return;
+    if (stampMark) { stampMark.clear(); stampMark = null; }
+    if (at < 0) return;
+    var line = cm.getLine(at);
+    var m = /@library:\s*(\S+)(?:\s+([0-9a-f]{6,}))?\s*(?:\((.*)\))?\s*$/.exec(line) || [];
+    var name = m[3] || (m[1] === 'default' ? 'Default' : m[1] || 'a library'), pinned = !!m[2];
+    var chip = document.createElement('span'); chip.className = 'stampchip';
+    chip.innerHTML = '<span>library</span><b></b>' + (pinned ? '<span class="pin">this version</span>' : '') +
+      '<svg class="i" width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    chip.querySelector('b').textContent = name;
+    chip.title = 'This patch runs with the library \u201c' + name + '\u201d' + (pinned ? ', the version it was saved with' : '') +
+      '. Click to switch libraries.\nIn the file: ' + line.trim();
+    chip.addEventListener('mousedown', function (e) { e.preventDefault(); e.stopPropagation(); });
+    chip.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      showTab('lib');
+      setTimeout(function () { if (fileMenuFor !== libFileEl) libFileEl.click(); }, 0);
+    });
+    stampMark = cm.markText({ line: at, ch: 0 }, { line: at, ch: line.length }, { replacedWith: chip, atomic: true, handleMouseEvents: false, inclusiveLeft: false, inclusiveRight: false });
+    stampMark.text = line;
+  }
+  cm.on('changes', markStamp);
+
+  // ---- errors shown at the line: "<phase> error (<file>:<line>[:<col>]): <message>" ----
+  // dsp.js is the patch editor, library/… the library editor; runtime.js has no
+  // editor here, so only the chip shows those.
+  function clearErrorMark(which) {
+    var m = errMarks[which];
+    if (!m) return;
+    errMarks[which] = null;
+    m.editor.removeLineClass(m.line, 'background', 'err-line');
+    if (m.near) m.editor.removeLineClass(m.near, 'background', 'err-near');
+    m.editor.setGutterMarker(m.line, 'errors', null);
+    m.widget.clear();
+  }
+  // The innermost bracket still open at the start of line `upto` (strings and comments skipped,
+  // roughly: a hint, not a parser). { ch, line } or null.
+  function unclosedBracket(editor, upto) {
+    var stack = [], close = { ')': '(', ']': '[', '}': '{' }, inBlock = false;
+    for (var l = 0; l <= upto && l <= editor.lastLine(); l++) {
+      var t = editor.getLine(l), q = null;
+      for (var i = 0; i < t.length; i++) {
+        var c = t[i];
+        if (inBlock) { if (c === '*' && t[i + 1] === '/') { inBlock = false; i++; } continue; }
+        if (q) { if (c === '\\') i++; else if (c === q) q = null; continue; }
+        if (c === '/' && t[i + 1] === '/') break;
+        if (c === '/' && t[i + 1] === '*') { inBlock = true; i++; continue; }
+        if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+        if (c === '(' || c === '[' || c === '{') stack.push({ ch: c, line: l });
+        else if (close[c]) { if (stack.length && stack[stack.length - 1].ch === close[c]) stack.pop(); else return null; }   // confused: say nothing
+      }
+    }
+    return stack.length ? stack[stack.length - 1] : null;
+  }
+  // Is column `col` (1-based, as the engine reports it; may be missing) within the first
+  // token of the line? Without a column we can't tell, so no.
+  function atLineStart(editor, line, col) {
+    if (!col) return false;
+    var text = editor.getLine(line) || '', first = text.search(/\S/);
+    if (first < 0) return true;
+    var tok = /^[\w$]+|^\S/.exec(text.slice(first))[0];
+    return +col - 1 <= first + tok.length;
+  }
+  function showErrorAtLine(text) {
+    var m = /^(.*?) error \(([^:)]+):(\d+)(?::(\d+))?\): ([\s\S]*)$/.exec(text || '');
+    if (!m) return;
+    var file = m[2], which = file === 'dsp.js' ? 'patch' : (file.indexOf('library/') === 0 || file === 'library.js') ? 'lib' : null;
+    if (!which) return;
+    var editor = which === 'patch' ? cm : cmLib;
+    var line = Math.min(Math.max(parseInt(m[3], 10) - 1, 0), editor.lastLine());
+    var tail = / — (previous version still running|the previous library is still running|the patch runs without it|muted until the next save)$/.exec(m[5]);
+    var message = tail ? m[5].slice(0, tail.index) : m[5];
+    clearErrorMark(which);
+    var handle = editor.addLineClass(line, 'background', 'err-line');
+    var dot = document.createElement('div'); dot.className = 'err-mark';
+    editor.setGutterMarker(line, 'errors', dot);
+    var node = document.createElement('div'); node.className = 'err-widget';
+    node.textContent = (m[1] === 'compile' ? '' : m[1] + ': ') + message;
+    // A parser that trips on this line was often left hanging by the one before (a missing
+    // bracket or comma): say so, and tint that line faintly.
+    var near = null, nearWhy = '';
+    if (/^SyntaxError: /.test(message)) {
+      var open = unclosedBracket(editor, line);
+      if (open && open.line !== line && /end of (script|input)|missing [)\]}]|Unexpected (token|keyword|identifier)/i.test(message)) {
+        near = open.line; nearWhy = 'The \u201c' + open.ch + '\u201d on line ' + (near + 1) + ' may not be closed.';
+      } else if (/^SyntaxError: Unexpected (token|identifier|keyword|string|number)/.test(message) && atLineStart(editor, line, m[4])) {
+        // Only when the parser stopped at the line's first token: then the line before is
+        // usually what's unfinished. Further along, the mistake is on this line.
+        for (var p = line - 1; p >= 0; p--) if (editor.getLine(p).trim()) { near = p; break; }
+        nearWhy = 'The mistake may be just above, on line ' + (near + 1) + '.';
+      }
+    }
+    var subs = [];
+    if (near !== null && near !== line) subs.push(nearWhy);
+    var undef = /ReferenceError: (?:Can't find variable: )?([A-Za-z_$][\w$]*)(?: is not defined)?/.exec(message);
+    if (undef && lastSwitch && lastSwitch.lost.indexOf(undef[1]) >= 0) {   // the library switch did this: say so, and keep the way back up
+      subs.push(undef[1] + ' came from ' + lastSwitch.from.name + '; this patch now uses ' + lastSwitch.to.name + '.');
+      var back = lastSwitch.from;
+      showNotice('Now on ', lastSwitch.to.name, ': the patch uses names it doesn\u2019t have.', 'Switch back', 'Back to ' + back.name, function () { pickLibrary(back.id); });
+      clearTimeout(noticeTimer);   // stays until switched back, saved, or another switch
+    }
+    if (tail) subs.push({ 'previous version still running': 'The previous version is still playing.', 'the previous library is still running': 'The previous library is still running.',
+                          'the patch runs without it': 'The patch runs without it.', 'muted until the next save': 'Muted until the next save.' }[tail[1]]);
+    subs.forEach(function (t) { var d = document.createElement('span'); d.className = 'sub'; d.textContent = t; node.appendChild(d); });
+    var nearHandle = near !== null && near !== line ? editor.addLineClass(near, 'background', 'err-near') : null;
+    var widget = editor.addLineWidget(line, node, { noHScroll: true });
+    errMarks[which] = { editor: editor, line: handle, widget: widget, near: nearHandle };
+    editor.scrollIntoView({ line: line, ch: 0 }, 80);
+  }
+
+  // ---- messages: log(), setStatus(), host notes → a toast for 2 seconds ----
+  var toastEl = document.getElementById('toast');
+  var toastTimer = null;
+  var toastLines = [];
+  // quiet: a patch's log() line (could be many a second) — shown, not read aloud. Everything
+  // else (the page's own confirmations, setStatus()) is read by a screen reader too.
+  function showToast(text, quiet) {
+    if (!quiet && srEl) srEl.textContent = text;
+    var now = performance.now();
+    // Keep the last few lines that arrived close together so a burst of log()
+    // calls is readable, then fade.
+    toastLines = toastLines.filter(function (l) { return now - l.t < 2000; });
+    toastLines.push({ t: now, s: text });
+    toastLines = toastLines.slice(-4);
+    toastEl.textContent = toastLines.map(function (l) { return l.s; }).join('\n');
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); toastLines = []; }, 2000);
+  }
+
+  // ---- called from native ----
+  // fromFile: the file changed on disk (or another one was chosen) → replace
+  // as an undoable edit; that code is what's loading now.
+  function setEditorCode(editor, doc, code, fromFile, focus) {
+    if (code !== editor.getValue()) {
+      if (fromFile) {
+        var cursor = editor.getCursor(), scroll = editor.getScrollInfo();
+        var last = editor.lastLine();
+        editor.replaceRange(code, { line: 0, ch: 0 }, { line: last, ch: editor.getLine(last).length }, 'file');
+        editor.setCursor(cursor);
+        editor.scrollTo(scroll.left, scroll.top);
+      } else {
+        editor.setValue(code); editor.clearHistory();
+        if (focus && editor === activeCm) editor.focus();   // never the hidden tab: keys would go there
+      }
+    }
+    doc.saved = code;
+    if (fromFile) { if (doc === lib) libSaving = true; startCompiling(); } else updateStatus();
+  }
+  window.__setCode = function (code, fromFile) { setEditorCode(cm, patch, code, fromFile, true); };
+  window.__setLibraryCode = function (code, fromFile) { setEditorCode(cmLib, lib, code || '', fromFile, false); };
+  // An example: replace the editor contents as one undoable edit. Native has
+  // already switched the engine to it, so this is the code that is running
+  // (⌘Z leaves the editor "edited"; ⌘S then brings the previous code back).
+  window.__replaceCode = function (code) {
+    var last = cm.lastLine();
+    cm.replaceRange(code, { line: 0, ch: 0 }, { line: last, ch: cm.getLine(last).length }, 'loadExample');
+    cm.setCursor({ line: 0, ch: 0 });
+    cm.focus();
+    patch.saved = code;
+    startCompiling();
+    showToast('example loaded and running (⌘Z to undo)');
+  };
+  var engineText = '', libText = '', loadText = '';
+  function updateTooltip() {
+    var lines = [];
+    if (engineText) lines.push('last message from the engine: ' + engineText);
+    if (loadText) lines.push(loadText);
+    var now = statusEl.querySelector('.ptext').textContent;   // what the chip says: explain that, not everything
+    if (/engine is off|no answer|waiting/.test(now)) lines.push('The host isn\u2019t rendering this plug-in (switched off, or its track not playing): the code runs when it resumes.');
+    else if (statusEl.dataset.cls === 'error') lines.push('Click for the whole error. \u2318S saves again once it\u2019s fixed.');
+    else lines.push('\u2318S saves and runs the patch; click for details and Restart.');
+    statusEl.title = lines.join('\n');
+    libStatusEl.title = (libText ? libText + '\n' : '') + libraryAbout() + ' ' +
+      (libFrozen() ? 'It can\u2019t be changed: Make my own copy.' : 'Saving a library restarts the patch from scratch (fresh state; knobs keep their values).');
+  }
+  // "recent peak" as percentages of the audio time budget
+  window.__setLoad = function (s) {
+    var parts = s.split(' ');
+    loadText = 'dsp load: ' + parts[0] + '% of the time budget (peak ' + parts[1] + '%)';
+    updateTooltip();
+  };
+  // text/isError: the patch's status. libraryError: the library's error text,
+  // '' when it loaded fine (it persists until the library changes again).
+  window.__setStatus = function (text, isError, libraryError) {
+    var afterLibrarySave = libSaving;
+    compiling = false;
+    libSaving = false;
+    engineSilent = false;
+    clearTimeout(compileTimer);
+    engineText = text;
+    libText = libraryError || '';
+    updateTooltip();
+    if (isError) {
+      // A library that loaded fine but broke the patch, while the patch isn't showing:
+      // its tab's dot goes red (setPill); say so once, since the line is on the other tab.
+      if (afterLibrarySave && !libText && tab !== 'patch' && text !== patch.error) showToast('the patch no longer compiles — patch tab: ' + errorSummary(text));
+      patch.error = text;
+      showErrorAtLine(text);
+    } else {
+      patch.error = null;
+      clearErrorMark('patch');
+      if (patch.saved !== null) patch.running = patch.saved;
+    }
+    if (libText) {
+      if (libText !== lib.error) showErrorAtLine(libText);
+      lib.error = libText;
+    } else {
+      lib.error = null;
+      clearErrorMark('lib');
+      if (lib.saved !== null) lib.running = lib.saved;
+    }
+    updateStatus();
+    // the patch's UI follows the code the engine accepted
+    if (window.__uiSync && patch.running !== null) window.__uiSync(patch.running, lib.running === null ? '' : lib.running);
+  };
+  // A ui() error (reported by the UI realm): in the chip and at the line; null clears it.
+  window.__uiError = function (text) {
+    patch.uiError = text || null;
+    if (text && !patch.error) showErrorAtLine(text);   // the engine's error, when there is one, keeps the line
+    else if (!text && !patch.error) clearErrorMark('patch');
+    updateStatus();
+  };
+  window.__setEngineAlive = function (alive) {
+    engineAlive = !!alive;
+    updateStatus();
+  };
+  window.__appendLog = function (text) {
+    text.split('\n').forEach(function (l) {
+      var said = l.charCodeAt(0) === 7;
+      if (said) l = l.slice(1);                           // setStatus(): same treatment, read aloud
+      if (l.trim()) showToast(l, !said);
+    });
+  };
+
+</script>
+<script src="introspect.js"></script>
+<script src="complete.js"></script>
+<script>completeAttach(cm); completeAttach(cmLib); completeSettings(document.getElementById('suggestseg'), document.getElementById('hintswitch'));</script>
+<script src="knobs.js"></script>
+<script src="chat.js"></script>
+<script src="ui-host.js"></script>
+<!-- Ready only now: native answers 'ready' with calls into chat.js and ui-host.js
+     (__setUISources, __setVersion, __chat…), which must exist by then. -->
+<script>__post({ type: 'ready' });</script>
+</body>
+</html>

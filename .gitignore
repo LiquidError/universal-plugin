@@ -1,0 +1,20 @@
+build/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+*.xcarchive
+tests/out/
+.DS_Store
+.claude/settings.local.json
+dist/
+
+# Developer ID certificate requests and keys (release.sh setup) never go in git
+*.key
+*.csr
+*.p12
+*.cer
+
+# The design skill's working files stay on this Mac
+.impeccable/
+DESIGN.md
+PRODUCT.md

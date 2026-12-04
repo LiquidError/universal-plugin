@@ -1,0 +1,91 @@
+name: UniversalPlugin
+options:
+  deploymentTarget:
+    macOS: "12.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "12.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"          # ad-hoc; see README if registration fails
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: YES     # required for the allow-jit entitlement
+    GENERATE_INFOPLIST_FILE: NO
+    CLANG_ENABLE_OBJC_ARC: YES
+    DEAD_CODE_STRIPPING: YES
+    GCC_C_LANGUAGE_STANDARD: gnu11
+
+targets:
+  UniversalPlugin:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+        excludes:
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.inkandswitch.UniversalPlugin
+        PRODUCT_NAME: UniversalPlugin
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+    dependencies:
+      - target: UniversalPluginExtension
+        embed: true
+        codeSign: true
+
+  UniversalPluginExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Extension/Sources
+      - path: Extension/Resources
+        buildPhase: resources
+        excludes:
+          - "default-library/**"
+          - "empty-library/**"
+      # The default library as a folder in the bundle (Resources/default-library/), not
+      # flattened: the plug-in installs it as library-versions/default/<fingerprint>/.
+      - path: Extension/Resources/default-library
+        type: folder
+        buildPhase: resources
+      # What New library… copies: a library.js that only explains, and starters that use only
+      # what is built in.
+      - path: Extension/Resources/empty-library
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.inkandswitch.UniversalPlugin.Extension
+        PRODUCT_NAME: UniversalPluginExtension
+        INFOPLIST_FILE: Extension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudioKit.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: WebKit.framework
+      - sdk: AppKit.framework
+
+  # Headless renderer: drives JSEngine directly, no host needed. Used by tests/run.sh
+  # (which builds it with a single clang line); this target exists so you can debug it.
+  uprender:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Tools/uprender
+      - path: Extension/Sources/JSEngine.c
+      - path: Extension/Sources/JSEngine.h
+      - path: Extension/Sources/UPFingerprint.c
+      - path: Extension/Sources/UPFingerprint.h
+    settings:
+      base:
+        PRODUCT_NAME: uprender
+        ENABLE_HARDENED_RUNTIME: NO
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+    dependencies:
+      - sdk: JavaScriptCore.framework
