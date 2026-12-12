@@ -35,9 +35,10 @@
   var POP_OUT_SVG = $('popbtn').innerHTML;
   var POP_IN_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10h-6V4"/><path d="M14 10l7-7"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>';
   window.__setPoppedOut = function (out) {
+    var popKey = (window.__KEYS && window.__KEYS.pop) || 'Ctrl+Shift+J';
     $('popbtn').innerHTML = out ? POP_IN_SVG : POP_OUT_SVG;
-    $('popbtn').title = out ? 'Bring the editor back into the host\'s window (\u21e7\u2318J)'
-                            : 'Open the editor in its own window, any size or shape (\u21e7\u2318J); again to bring it back';
+    $('popbtn').title = out ? 'Bring the editor back into the host\'s window (' + popKey + ')'
+                            : 'Open the editor in its own window, any size or shape (' + popKey + '); again to bring it back';
   };
 
   // ---- settings: the model and effort under the prompt; the key, the model with a few words
@@ -485,7 +486,7 @@
       case 'history': renderHistory(e.messages, e.meta); break;
       case 'turnStart': startAssistant(); break;
       case 'request': endBlock(); setPhase(e.round ? 'reading the result… (round ' + (e.round + 1) + ')' : (e.attempt ? 'sending again…' : 'sending…')); break;
-      case 'connected': if (cur && cur.phase) setPhase('waiting for Claude…' + (e.cacheRead ? ' · context cached' : '')); break;
+      case 'connected': if (cur && cur.phase) setPhase('waiting for Agent…' + (e.cacheRead ? ' · context cached' : '')); break;
       case 'thinkingStart': ensureBlock('think'); break;
       case 'thinkingEnd': if (cur && cur.kind === 'think') endBlock(); break;
       case 'text': appendDelta('text', e.delta || ''); break;
@@ -527,7 +528,7 @@
     versionsEl.style.top = (r.bottom - rootR.top + 2) + 'px';
     if (!names.length) {
       var n = document.createElement('div'); n.className = 'vnote';
-      n.textContent = 'No saved versions yet — a copy goes to history/ before every edit Claude makes.';
+      n.textContent = 'No saved versions yet — a copy goes to history/ before every Agent edit.';
       versionsEl.appendChild(n);
     }
     names.forEach(function (name) {

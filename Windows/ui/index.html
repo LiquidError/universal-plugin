@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Universal Plug-In Studio</title>
+    <style>
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #0f1117;
+        color: #e2e8f0;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        overflow: hidden;
+      }
+      .up-boot-splash {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: #0f1117;
+      }
+      .up-boot-ring {
+        width: 40px;
+        height: 40px;
+        border-radius: 50%;
+        border: 2.5px solid rgba(56, 189, 248, 0.16);
+        border-top-color: #38bdf8;
+        border-right-color: #f97316;
+        animation: upSpin 0.85s linear infinite;
+      }
+      .up-boot-title {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+        color: #e2e8f0;
+      }
+      .up-boot-sub {
+        font-size: 11px;
+        color: #64748b;
+        margin-top: -8px;
+      }
+      @keyframes upSpin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="up-boot-splash">
+        <div class="up-boot-ring"></div>
+        <div class="up-boot-title">UNIVERSAL STUDIO</div>
+        <div class="up-boot-sub">Loading audio canvas…</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

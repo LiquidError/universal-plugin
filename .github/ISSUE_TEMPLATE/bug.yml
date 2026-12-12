@@ -1,0 +1,40 @@
+name: Something doesn't work
+description: A crash, a wrong sound, or something that doesn't do what it says
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can I make it happen?
+      description: Start from a new track if you can.
+      placeholder: |
+        1. Add Universal Plug-In to a MIDI track
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plug-in version
+      description: The end of the name of the zip you downloaded, or the commit if you built it yourself.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: DAW and Windows version
+      placeholder: Ableton Live 12.2, Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: patch
+    attributes:
+      label: The patch
+      description: Open the Code tab, select everything and paste it here. It includes the canvas. Leave out anything you don't want public.
+      render: js

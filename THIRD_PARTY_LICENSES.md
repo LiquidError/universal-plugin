@@ -29,3 +29,36 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+---
+
+## Windows VST3 Port & Universal Studio Dependencies
+
+The following permissive third-party libraries are used by the Windows VST3 port and Universal Studio UI (fetched at build time into `Windows/third_party/`, Cargo, or `Windows/ui/node_modules/`):
+
+### Steinberg VST3 SDK (v3.8.1)
+- **License:** MIT License (`Copyright (c) 2026, Steinberg Media Technologies GmbH`)
+- **Source:** https://github.com/steinbergmedia/vst3sdk
+- *VST is a trademark of Steinberg Media Technologies GmbH, registered in Europe and other countries.*
+
+### Google V8 & `rusty_v8` (`v8` crate)
+- **V8 Engine License:** BSD-3-Clause (`Copyright 2014, the V8 project authors`) — https://v8.dev/
+- **`rusty_v8` Bindings License:** MIT License (`Copyright 2019-2025 the Deno authors`) — https://github.com/denoland/rusty_v8
+
+### Microsoft Edge WebView2 SDK (1.0.2903.40)
+- **License:** BSD-3-Clause (`Copyright (C) Microsoft Corporation. All rights reserved.`)
+- **Source:** https://www.nuget.org/packages/Microsoft.Web.WebView2/
+
+### nlohmann/json (v3.11.3)
+- **License:** MIT License (`Copyright (c) 2013-2023 Niels Lohmann`)
+- **Source:** https://github.com/nlohmann/json
+
+### dr_libs (`dr_wav`, `dr_flac`, `dr_mp3`)
+- **License:** Public Domain / MIT-0 (`David Reid`)
+- **Source:** https://github.com/mackron/dr_libs
+
+### Universal Studio Web UI Packages
+- **@ui-sdk/react & @ui-sdk/core:** Apache-2.0 (`Vercel Labs`) — https://ui-sdk.dev
+- **React & ReactDOM:** MIT License (`Meta Platforms, Inc.`) — https://react.dev
+- **lucide-react:** ISC License (`Lucide Contributors`) — https://lucide.dev
+

@@ -18,3 +18,11 @@ dist/
 .impeccable/
 DESIGN.md
 PRODUCT.md
+
+# Windows port build outputs and fetched SDKs
+Windows/jsengine-v8/target/
+Windows/third_party/
+Windows/ui/node_modules/
+Windows/ui/dist/
+__pycache__/
+*.pyc

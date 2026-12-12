@@ -474,6 +474,10 @@
   #about a.alogo { flex: none; width: 44.2px; height: 42.7px; margin-top: 0.35px; background: var(--ink);
     -webkit-mask: var(--islogo) center / contain no-repeat; mask: var(--islogo) center / contain no-repeat; }
   #about a.alogo:hover { opacity: 0.75; text-decoration: none; }
+  #about .studio-list { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; color: var(--ink-2); }
+  #about .studio-list li { display: grid; grid-template-columns: 84px 1fr; gap: 10px; align-items: baseline; }
+  #about .studio-list strong { color: var(--ink); font-weight: 600; }
+  #about .studio-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   /* Claude's settings */
   .keyform { display: flex; gap: 8px; align-items: center; }
   .keyform input { flex: 1 1 auto; }
@@ -643,7 +647,7 @@
       <div id="tabs" role="tablist">
         <button id="tabpatch" class="tab on" role="tab" aria-selected="true" data-tip="The patch: this instance's code."><span class="dot"></span>patch</button>
         <button id="tablib" class="tab" role="tab" aria-selected="false" data-tip="The library: code your patches share, loaded before the patch. Each patch names its library; the default is built in, and you can make your own."><span class="dot"></span>library</button>
-        <button id="tabchat" class="tab chat" role="tab" aria-selected="false" aria-label="help" data-tip="Help: ask Claude for a patch, or a change to the patch or the library (&#8984;J; again to go back)"><svg class="i spark" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2c.3 3.4 1.9 5.2 5.6 5.8-3.7.6-5.3 2.4-5.6 5.8-.3-3.4-1.9-5.2-5.6-5.8C6.1 6.4 7.7 4.6 8 1.2z" fill="currentColor"/></svg><span class="dot"></span><span class="tl">help</span></button>
+        <button id="tabchat" class="tab chat" role="tab" aria-selected="false" aria-label="agents" data-tip="Agents: ask an agent for a patch, or a change to the patch or the library (&#8984;J; again to go back)"><span class="dot"></span><span class="tl">agents</span></button>
       </div>
       <div class="group" id="patchhead">
         <button id="file" class="file" aria-haspopup="menu"><span class="ftext">untitled</span><span class="ftag">in this project only</span><svg class="i chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -661,10 +665,10 @@
         <span class="split" id="libsavesplit"><button id="libsave" class="btn primary" title="Save the library: writes the file and restarts this instance from scratch — fresh state, knobs kept (&#8984;S in this tab; &#8997;&#8679;&#8984;S: knobs to their defaults too)">Save</button><button id="libsavemore" class="btn primary more" aria-haspopup="menu" aria-expanded="false" aria-label="More ways to save the library" title="Save the library, restart with the knobs at their defaults"><svg class="i" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button></span>
       </div>
       <div class="group" id="chathead">
-        <span class="hint">Claude sees the patch and the library, and edits both.</span>
+        <span class="hint">Agents see the patch and the library, and edit both.</span>
         <span class="spacer"></span>
         <button id="chatclear" class="btn ghost" title="Clear the conversation">Clear</button>
-        <button id="chatgear" class="btn icon" aria-label="Claude settings" title="Claude: API key, model, thinking"><svg class="i" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+        <button id="chatgear" class="btn icon" aria-label="Agent settings" title="Agents: API keys, model, thinking"><svg class="i" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
       </div>
       <span id="kbd" title="Keyboard input isn't reaching the editor. Click in the code; if that doesn't help, the host has the keyboard."><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>no focus</span>
       <span class="vsep"></span>
@@ -686,15 +690,15 @@
           <div class="links"><button class="try" data-help="api" title="docs/api.md on GitHub, in your browser">API reference ↗</button><button class="try" data-help="examples">Examples</button><button class="try" data-help="keys">Keyboard shortcuts</button></div>
         </section>
         <section class="half claude">
-          <h2>Ask Claude</h2>
-          <p>Describe a patch, or a change to this one. Claude reads the patch and its library, edits them, and sees whether they compile; each edit shows up here with its diff and a Revert button.</p>
+          <h2>Ask Agents</h2>
+          <p>Describe a patch, or a change to this one. Agents read the patch and its library, edit them, and see whether they compile; each edit shows up here with its diff and a Revert button.</p>
           <div class="tries">
             <button class="try">Make a warm pad that swells in slowly</button>
             <button class="try">Add a chorus to this patch</button>
             <button class="try">Why don’t I hear anything?</button>
             <button class="try">Explain what this patch does</button>
           </div>
-          <p class="needkey">Claude needs an Anthropic API key (usage is billed to your account). <button class="btn" id="chataddkey">Add a key…</button></p>
+          <p class="needkey">Agents need a Gemini or Anthropic API key (usage is billed to your account). <button class="btn" id="chataddkey">Add a key…</button></p>
         </section>
       </div>
       <div id="transcript"></div>
@@ -728,33 +732,46 @@
     </div>
     <div class="sec row"><span class="lbl">Theme<span class="sub">Auto follows the host's appearance.</span></span><span class="seg" id="themeseg"><button data-theme="auto">Auto</button><button data-theme="dark">Dark</button><button data-theme="light">Light</button></span></div>
     <div class="sec row"><span class="lbl">Parameters exported to the DAW<span class="sub">How many of a patch's parameters the DAW gets as its own controls, counting from the first. It names them Knob 1, Knob 2&hellip;</span><span class="sub listednote" id="listednote" hidden></span></span><span class="seg" id="listedseg" role="group" aria-label="Parameters exported to the DAW"><button data-n="0">None</button><button data-n="8">8</button><button data-n="16">16</button><button data-n="32">32</button><button data-n="64">64</button></span></div>
-    <div class="sec row"><span class="lbl">Suggestions<span class="sub">Names from the library and the patch. When asked: &#8963;Space.</span></span><span class="seg" id="suggestseg"><button data-suggest="type">As you type</button><button data-suggest="ask">When asked</button><button data-suggest="off">Off</button></span></div>
+    <div class="sec row"><span class="lbl">Suggestions<span class="sub">Names from the library and the patch. When asked: <span data-key="suggest">&#8963;Space</span>.</span></span><span class="seg" id="suggestseg"><button data-suggest="type">As you type</button><button data-suggest="ask">When asked</button><button data-suggest="off">Off</button></span></div>
     <div class="sec row"><label class="lbl" for="hintswitch">Argument hints<span class="sub">Inside a call's parentheses: its arguments, the one you're on in bold.</span></label><input type="checkbox" class="switch" id="hintswitch"></div>
     <div class="sec"><div class="lbl">Keyboard shortcuts</div><div class="keys grid">
-      <kbd>&#8984;S</kbd><span>Save: run the new code; state and knobs stay</span>
-      <kbd>&#8679;&#8984;S</kbd><span>Restart: save, then start from scratch; knobs stay</span>
-      <kbd>&#8997;&#8679;&#8984;S</kbd><span>Restart with default knobs: save, then start as if new</span>
-      <kbd>&#8984;J</kbd><span>Help (Claude), and back to the code</span>
-      <kbd>&#8679;&#8984;J</kbd><span>The editor in a window of its own, and back</span>
-      <kbd>&#8984;\</kbd><span>Hide the code: the instrument alone, and back</span>
-      <kbd>&#8984;F</kbd><span>Find in the code (&#8984;&#8997;F replaces)</span>
-      <kbd>&#8963;Space</kbd><span>Suggest names (&#8984;I also works; typing does too, unless Suggestions says otherwise)</span>
+      <kbd data-key="save">&#8984;S</kbd><span>Save: run the new code; state and knobs stay</span>
+      <kbd data-key="restart">&#8679;&#8984;S</kbd><span>Restart: save, then start from scratch; knobs stay</span>
+      <kbd data-key="reload">&#8997;&#8679;&#8984;S</kbd><span>Restart with default knobs: save, then start as if new</span>
+      <kbd data-key="chat">&#8984;J</kbd><span>Agents chat, and back to the code</span>
+      <kbd data-key="pop">&#8679;&#8984;J</kbd><span>The editor in a window of its own, and back</span>
+      <kbd data-key="collapse">&#8984;\</kbd><span>Hide the code: the instrument alone, and back</span>
+      <kbd data-key="find">&#8984;F</kbd><span>Find in the code (<span data-key="replace">&#8984;&#8997;F</span> replaces)</span>
+      <kbd data-key="suggest">&#8963;Space</kbd><span>Suggest names (<span data-key="suggestAlt">&#8984;I</span> also works; typing does too, unless Suggestions says otherwise)</span>
     </div></div>
+    <div class="sec" id="aboutstudio" hidden>
+      <div class="studio-head">
+        <div>
+          <div class="lbl">Universal Studio <span class="sub">Visual sound-design layer built on the same live V8 audio engine.</span></div>
+        </div>
+        <button class="btn" id="aboutopenstudio" type="button">Open Studio</button>
+      </div>
+      <ul class="studio-list">
+        <li><strong>Sound Canvas</strong><span>Drag-and-drop modular patching with Cycle-synced sections, Beat Grid, Kick/Perc Labs, Cycle Merger, Sample Library browser, and Spacebar playback.</span></li>
+        <li><strong>Console</strong><span>Live OLED oscilloscope, stereo VU meters, Ableton Move M1–M8 encoders, playable Pads &amp; Keys, Chord audition, Hold latch, and Panic silence.</span></li>
+        <li><strong>Inspire &amp; Agent</strong><span>Built-in synth/FX presets plus multi-model Agent patch editing (Windows DPAPI encrypted keys) and local MCP control.</span></li>
+      </ul>
+    </div>
   </div>
 </div>
 <div class="sheetwrap" id="claudesheet">
-  <div class="modal" role="dialog" aria-modal="true" aria-label="Claude">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Agents">
     <button class="btn icon x" data-close aria-label="Close" title="Close (Esc)"><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-    <h2><svg class="i" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2c.3 3.4 1.9 5.2 5.6 5.8-3.7.6-5.3 2.4-5.6 5.8-.3-3.4-1.9-5.2-5.6-5.8C6.1 6.4 7.7 4.6 8 1.2z" fill="currentColor"/></svg> Claude</h2>
-    <p class="lede">Runs on your own Anthropic API key; what it uses is billed to that key's account.</p>
+    <h2>Agents</h2>
+    <p class="lede">Runs on your own Gemini or Anthropic API key; what it uses is billed to that key's account.</p>
     <div class="sec">
-      <div class="row"><span class="lbl">API key<span class="sub">Kept on this Mac, in the plug-in's own container (not in ~/Music). Never shown here.</span></span>
+      <div class="row"><span class="lbl">API key<span class="sub" id="keystoragenote">Kept on this Mac, in the plug-in's own container (not in ~/Music). Never shown here.</span></span>
         <span class="keysaved" id="keysaved"><span class="dot ok"></span>saved <button class="btn" id="keyreplace">Replace&hellip;</button></span></div>
-      <div class="keyform" id="keyform" style="margin-top:8px"><input id="chatkey" type="password" placeholder="sk-ant-&hellip;" spellcheck="false" autocomplete="off"><button id="chatkeysave" class="btn primary">Save</button></div>
-      <div class="sub" id="keyhint" style="margin-top:6px">No key yet? Make one at <a href="#" data-url="https://console.anthropic.com/settings/keys">console.anthropic.com</a>.</div>
+      <div class="keyform" id="keyform" style="margin-top:8px"><input id="chatkey" type="password" placeholder="AIza&hellip; (Gemini) or sk-ant-&hellip; (Claude)" spellcheck="false" autocomplete="off"><button id="chatkeysave" class="btn primary">Save</button></div>
+      <div class="sub" id="keyhint" style="margin-top:6px">No key yet? Make one at <a href="#" data-url="https://aistudio.google.com/apikey">aistudio.google.com</a> or <a href="#" data-url="https://console.anthropic.com/settings/keys">console.anthropic.com</a>.</div>
     </div>
     <div class="sec"><div class="lbl">Model<span class="sub">For the next turn; the menu under the prompt switches it too.</span></div><div class="models" id="models"></div></div>
-    <div class="sec row"><label class="lbl" for="chatthink">Show Claude's thinking<span class="sub">A summary in the transcript, as it thinks.</span></label><input type="checkbox" class="switch" id="chatthink"></div>
+    <div class="sec row"><label class="lbl" for="chatthink">Show agent thinking<span class="sub">A summary in the transcript, as it thinks.</span></label><input type="checkbox" class="switch" id="chatthink"></div>
   </div>
 </div>
 <div id="srstatus" class="sr" aria-live="polite"></div>
@@ -776,6 +793,58 @@
 <!-- dev-mock.js is inert inside the real plug-in; in a browser it fakes the native bridge. -->
 <script src="dev-mock.js"></script>
 <script>
+  var IS_MAC = window.__IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  var KEYS = window.__KEYS = {
+    save: IS_MAC ? '\u2318S' : 'Ctrl+S',
+    restart: IS_MAC ? '\u21e7\u2318S' : 'Ctrl+Shift+S',
+    reload: IS_MAC ? '\u2325\u21e7\u2318S' : 'Ctrl+Alt+Shift+S',
+    chat: IS_MAC ? '\u2318J' : 'Ctrl+J',
+    pop: IS_MAC ? '\u21e7\u2318J' : 'Ctrl+Shift+J',
+    collapse: IS_MAC ? '\u2318\\' : 'Ctrl+\\',
+    find: IS_MAC ? '\u2318F' : 'Ctrl+F',
+    replace: IS_MAC ? '\u2318\u2325F' : 'Ctrl+H',
+    suggest: IS_MAC ? '\u2303Space' : 'Ctrl+Space',
+    suggestAlt: IS_MAC ? '\u2318I' : 'Ctrl+I',
+    undo: IS_MAC ? '\u2318Z' : 'Ctrl+Z',
+    send: IS_MAC ? '\u2318\u21a9' : 'Ctrl+Enter'
+  };
+  (function applyPlatformLabels() {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-key]'), function (el) {
+      var k = el.getAttribute('data-key');
+      if (KEYS[k]) el.textContent = KEYS[k];
+    });
+    if (!IS_MAC) {
+      var tabChat = document.getElementById('tabchat');
+      if (tabChat) tabChat.setAttribute('data-tip', 'Agents: ask an agent for a patch, or a change to the patch or the library (' + KEYS.chat + '; again to go back)');
+      var runBtn = document.getElementById('run');
+      if (runBtn) runBtn.title = 'Save: compile and run, keeping state and knobs (' + KEYS.save + ')';
+      var libSaveBtn = document.getElementById('libsave');
+      if (libSaveBtn) libSaveBtn.title = 'Save the library: writes the file and restarts this instance from scratch \u2014 fresh state, knobs kept (' + KEYS.save + ' in this tab; ' + KEYS.reload + ': knobs to their defaults too)';
+      var popBtn = document.getElementById('popbtn');
+      if (popBtn) popBtn.title = 'Open the editor in its own window, any size or shape (' + KEYS.pop + '); again to bring it back';
+      var colBtn = document.getElementById('collapsebtn');
+      if (colBtn) colBtn.title = 'Hide the code: the patch\'s UI takes the window (' + KEYS.collapse + '; the handle at the bottom, or ' + KEYS.collapse + ' again, brings it back)';
+      var chatIn = document.getElementById('chatinput');
+      if (chatIn) chatIn.placeholder = 'Ask for a patch, or a change\u2026 (' + KEYS.send + ' to send)';
+      var chatSend = document.getElementById('chatsend');
+      if (chatSend) chatSend.title = 'Send (' + KEYS.send + ')';
+      var keyNote = document.getElementById('keystoragenote');
+      if (keyNote) keyNote.textContent = 'Encrypted on this PC with Windows DPAPI (not in your Music folder). Never shown here.';
+      var studioSec = document.getElementById('aboutstudio');
+      if (studioSec) studioSec.hidden = false;
+      var openStudioBtn = document.getElementById('aboutopenstudio');
+      if (openStudioBtn) {
+        openStudioBtn.addEventListener('click', function () {
+          try {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bridge) {
+              window.webkit.messageHandlers.bridge.postMessage({ type: 'switchUi', mode: 'studio' });
+            }
+          } catch (e) {}
+        });
+      }
+    }
+  })();
+
   // VS Code-flavoured editing on top of CodeMirror's sublime keymap: multiple cursors
   // (⌘D next occurrence, ⌘⇧L all, ⌘⌥↑/↓ add a cursor, ⌥-click, Esc back to one), line
   // moves and copies (⌥↑/↓, ⇧⌥↑/↓), ⌘⇧K delete line, ⌘↩ / ⇧⌘↩ insert a line, ⌘] / ⌘[ and
@@ -818,12 +887,13 @@
         'Cmd-/': 'toggleComment', 'Ctrl-/': 'toggleComment',
         'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
         'Shift-Alt-Up': 'copyLineUp', 'Shift-Alt-Down': 'duplicateLine',
-        'Cmd-Shift-K': 'deleteLine',
+        'Cmd-Shift-K': 'deleteLine', 'Ctrl-Shift-K': 'deleteLine',
         'Cmd-Alt-Up': 'addCursorToPrevLine', 'Cmd-Alt-Down': 'addCursorToNextLine',
-        'Cmd-Shift-L': 'selectAllOccurrences',
-        'Cmd-]': 'indentMore', 'Cmd-[': 'indentLess', 'Shift-Tab': 'indentLess',
-        'Cmd-J': false, 'Shift-Cmd-J': false,
-        'Cmd-I': false, 'Shift-Cmd-I': false, 'Cmd-M': false
+        'Ctrl-Alt-Up': 'addCursorToPrevLine', 'Ctrl-Alt-Down': 'addCursorToNextLine',
+        'Cmd-Shift-L': 'selectAllOccurrences', 'Ctrl-Shift-L': 'selectAllOccurrences',
+        'Cmd-]': 'indentMore', 'Cmd-[': 'indentLess', 'Ctrl-]': 'indentMore', 'Ctrl-[': 'indentLess', 'Shift-Tab': 'indentLess',
+        'Cmd-J': false, 'Shift-Cmd-J': false, 'Ctrl-J': false, 'Shift-Ctrl-J': false,
+        'Cmd-I': false, 'Shift-Cmd-I': false, 'Ctrl-I': false, 'Shift-Ctrl-I': false, 'Cmd-M': false
       }
     });
   }
@@ -999,7 +1069,7 @@
   var ICON_RELOAD = SVG('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><circle cx="12" cy="12" r="3.5"/><path d="M12 12V8.5"/>');
   var ICON_LINE = SVG('<path d="M4 6h16M4 12h10M4 18h16"/>');
   var STATE_NOTES = {
-    'edited': 'The editor has changes that aren\u2019t running yet: \u2318S saves and runs them.',
+    'edited': 'The editor has changes that aren\u2019t running yet: ' + KEYS.save + ' saves and runs them.',
     'compiling\u2026': 'Compiling what was just saved.',
     'saving\u2026': 'Loading the library, then the patch again.',
     'saved (no answer from audio engine)': 'Saved, but the audio engine hasn\u2019t answered yet.',
@@ -1028,17 +1098,17 @@
       (det ? '<div class="det">' + esc(det) + '</div>' : '') + (cls === 'error' && full ? '<div class="msg">' + esc(full) + '</div>' : '') + '</div>';
     if (line !== null && cls === 'error') h += item('line', ICON_LINE, 'Show line ' + (line + 1), '', '');
     h += '<hr>';
-    if (isLib) h += item('libreload', ICON_RELOAD, 'Save, restart with default knobs', '\u2325\u21e7\u2318S', 'Save the library, then start the patch as if new: fresh state, knobs to their defaults.');
+    if (isLib) h += item('libreload', ICON_RELOAD, 'Save, restart with default knobs', KEYS.reload, 'Save the library, then start the patch as if new: fresh state, knobs to their defaults.');
     else {   // with an error, starting over drops the version still playing: nothing new can start
       var stops = cls === 'error' ? ' With this error, the sound stops until it\u2019s fixed.' : '';
-      h += item('restart', ICON_RESTART, 'Restart', '\u21e7\u2318S', 'Save, then start from scratch: fresh state, knobs stay.' + stops) +
-           item('reload', ICON_RELOAD, 'Restart with default knobs', '\u2325\u21e7\u2318S', 'Save, then start as if new: fresh state, knobs to their defaults.' + stops);
+      h += item('restart', ICON_RESTART, 'Restart', KEYS.restart, 'Save, then start from scratch: fresh state, knobs stay.' + stops) +
+           item('reload', ICON_RELOAD, 'Restart with default knobs', KEYS.reload, 'Save, then start as if new: fresh state, knobs to their defaults.' + stops);
     }
     statMenuEl.innerHTML = h;
     var busy = document.body.classList.contains('chat-busy');
     Array.prototype.forEach.call(statMenuEl.querySelectorAll('.mi'), function (b) {
       var act = b.getAttribute('data-act');
-      if (busy && act !== 'line') { b.disabled = true; b.style.opacity = 0.5; b.title = 'Claude is working'; }
+      if (busy && act !== 'line') { b.disabled = true; b.style.opacity = 0.5; b.title = 'Agent is working'; }
       b.addEventListener('click', function () {
         closeStatMenu();
         if (act === 'restart' || act === 'reload') { save(act); cm.focus(); }
@@ -1189,6 +1259,16 @@
   cm.on('change', updateStatus);
   cm.on('changes', function () { refreshPatchButton(); });   // the title line may have changed
   cmLib.on('change', updateStatus);
+  // Windows: native holds the edits that aren't saved, because this page goes away when the
+  // window closes or changes to Studio. It gives them back in __setCode.
+  function tellUnsaved(editor, doc, file) {
+    if (IS_MAC) return;
+    editor.on('changes', function () {
+      if (doc.saved !== null) post({ type: 'unsaved', file: file, code: editor.getValue(), base: doc.saved });
+    });
+  }
+  tellUnsaved(cm, patch, 'patch');
+  tellUnsaved(cmLib, lib, 'library');
 
   function startCompiling() {
     compiling = true;
@@ -1227,15 +1307,15 @@
     closeStatMenu(); closeFileMenu(); closeSaveMenu();
     var isLib = btn.id === 'libsavemore', stops = !isLib && patch.error ? ' With this error, the sound stops until it\u2019s fixed.' : '';
     saveMenuEl.innerHTML = isLib
-      ? item('libsave', ICON_SAVE, 'Save', '\u2318S', 'Writes the library and restarts: fresh state, knobs kept.') +
-        item('libreload', ICON_RELOAD, 'Save, restart with default knobs', '\u2325\u21e7\u2318S', 'As if new: fresh state, knobs to their defaults.')
-      : item('save', ICON_SAVE, 'Save', '\u2318S', 'Runs the new code, keeping state and knobs.') +
-        item('restart', ICON_RESTART, 'Save and restart', '\u21e7\u2318S', 'Fresh state, knobs stay.' + stops) +
-        item('reload', ICON_RELOAD, 'Save, restart with default knobs', '\u2325\u21e7\u2318S', 'As if new: fresh state, knobs to their defaults.' + stops);
+      ? item('libsave', ICON_SAVE, 'Save', KEYS.save, 'Writes the library and restarts: fresh state, knobs kept.') +
+        item('libreload', ICON_RELOAD, 'Save, restart with default knobs', KEYS.reload, 'As if new: fresh state, knobs to their defaults.')
+      : item('save', ICON_SAVE, 'Save', KEYS.save, 'Runs the new code, keeping state and knobs.') +
+        item('restart', ICON_RESTART, 'Save and restart', KEYS.restart, 'Fresh state, knobs stay.' + stops) +
+        item('reload', ICON_RELOAD, 'Save, restart with default knobs', KEYS.reload, 'As if new: fresh state, knobs to their defaults.' + stops);
     var busy = document.body.classList.contains('chat-busy');
     Array.prototype.forEach.call(saveMenuEl.querySelectorAll('.mi'), function (b) {
       var act = b.getAttribute('data-act');
-      if (busy) { b.disabled = true; b.style.opacity = 0.5; b.title = 'Claude is working'; }
+      if (busy) { b.disabled = true; b.style.opacity = 0.5; b.title = 'Agent is working'; }
       b.addEventListener('click', function () {
         closeSaveMenu();
         if (act === 'libsave' || act === 'libreload') { saveLibrary(act === 'libreload'); cmLib.focus(); }
@@ -1940,7 +2020,7 @@
   // ---- called from native ----
   // fromFile: the file changed on disk (or another one was chosen) → replace
   // as an undoable edit; that code is what's loading now.
-  function setEditorCode(editor, doc, code, fromFile, focus) {
+  function setEditorCode(editor, doc, code, fromFile, focus, edits) {
     if (code !== editor.getValue()) {
       if (fromFile) {
         var cursor = editor.getCursor(), scroll = editor.getScrollInfo();
@@ -1954,10 +2034,16 @@
       }
     }
     doc.saved = code;
+    if (typeof edits === 'string') {   // as one edit, so undo gives the saved code
+      var end = editor.lastLine();
+      editor.replaceRange(edits, { line: 0, ch: 0 }, { line: end, ch: editor.getLine(end).length }, 'unsaved');
+      editor.setCursor({ line: 0, ch: 0 });
+    }
     if (fromFile) { if (doc === lib) libSaving = true; startCompiling(); } else updateStatus();
   }
-  window.__setCode = function (code, fromFile) { setEditorCode(cm, patch, code, fromFile, true); };
-  window.__setLibraryCode = function (code, fromFile) { setEditorCode(cmLib, lib, code || '', fromFile, false); };
+  // edits (Windows): what was typed and not saved before this page opened
+  window.__setCode = function (code, fromFile, edits) { setEditorCode(cm, patch, code, fromFile, true, edits); };
+  window.__setLibraryCode = function (code, fromFile, edits) { setEditorCode(cmLib, lib, code || '', fromFile, false, edits); };
   // An example: replace the editor contents as one undoable edit. Native has
   // already switched the engine to it, so this is the code that is running
   // (⌘Z leaves the editor "edited"; ⌘S then brings the previous code back).
@@ -1968,7 +2054,7 @@
     cm.focus();
     patch.saved = code;
     startCompiling();
-    showToast('example loaded and running (⌘Z to undo)');
+    showToast('example loaded and running (' + KEYS.undo + ' to undo)');
   };
   var engineText = '', libText = '', loadText = '';
   function updateTooltip() {
@@ -1977,8 +2063,8 @@
     if (loadText) lines.push(loadText);
     var now = statusEl.querySelector('.ptext').textContent;   // what the chip says: explain that, not everything
     if (/engine is off|no answer|waiting/.test(now)) lines.push('The host isn\u2019t rendering this plug-in (switched off, or its track not playing): the code runs when it resumes.');
-    else if (statusEl.dataset.cls === 'error') lines.push('Click for the whole error. \u2318S saves again once it\u2019s fixed.');
-    else lines.push('\u2318S saves and runs the patch; click for details and Restart.');
+    else if (statusEl.dataset.cls === 'error') lines.push('Click for the whole error. ' + KEYS.save + ' saves again once it\u2019s fixed.');
+    else lines.push(KEYS.save + ' saves and runs the patch; click for details and Restart.');
     statusEl.title = lines.join('\n');
     libStatusEl.title = (libText ? libText + '\n' : '') + libraryAbout() + ' ' +
       (libFrozen() ? 'It can\u2019t be changed: Make my own copy.' : 'Saving a library restarts the patch from scratch (fresh state; knobs keep their values).');

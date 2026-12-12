@@ -239,6 +239,15 @@ void JSEnginePushMIDI(JSEngine *e, uint32_t frameOffset,
 void JSEngineQueueMIDI(JSEngine *e, const uint8_t *data, uint32_t length);   // main thread
 void JSEngineDrainQueuedMIDI(JSEngine *e);                                   // render thread, after ClearMIDI
 
+#ifdef _WIN32
+// Render thread, before JSEngineProcess (the Windows engine only). The host's transport at the
+// start of this block. Patches read it as `__transport`, a Float64Array that exists from the
+// start: [calls so far, playing, tempo, position, loop start, loop end], the last three in quarter
+// notes. Tempo 0 = the host gave none. Loop end 0 = the host isn't looping.
+void JSEngineSetTransport(JSEngine *e, bool playing, double bpm, double quarterNotes,
+                          double loopStart, double loopEnd);
+#endif
+
 // Render thread. Applies pending reset / source (creating the context and
 // compiling if needed), then calls process(). Returns true if process() ran
 // successfully; when it returns false the caller should output silence.

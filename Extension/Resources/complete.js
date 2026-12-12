@@ -726,6 +726,7 @@
     cm.addKeyMap({
       'Ctrl-Space': function (cm) { if (prefs.suggest === 'off') return CodeMirror.Pass; update(cm, true); },
       'Cmd-I': function (cm) { if (prefs.suggest === 'off') return CodeMirror.Pass; update(cm, true); },
+      'Ctrl-I': function (cm) { if (prefs.suggest === 'off') return CodeMirror.Pass; update(cm, true); },
       Esc: function (cm) {   // the hint goes away for this call; otherwise Esc does what it did
         if (hint.classList.contains('show')) { var c = callAt(bufferOf(cm), cm.indexFromPos(cm.getCursor())); hintOff = c ? c.open : null; hint.classList.remove('show'); return; }
         return CodeMirror.Pass;

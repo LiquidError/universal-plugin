@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: The macOS version
+    url: https://github.com/inkandswitch/universal-plugin
+    about: Ink & Switch makes the macOS Audio Unit. This fork only covers Windows and Universal Studio.

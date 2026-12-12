@@ -1,0 +1,12 @@
+[package]
+name = "jsengine-v8"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "jsengine_v8"
+crate-type = ["staticlib"]
+
+[dependencies]
+v8 = "135"
+libc = "0.2"

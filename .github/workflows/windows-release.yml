@@ -1,0 +1,172 @@
+name: Windows VST3 Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag / version (e.g. v0.1.0-win)"
+        required: true
+        default: "v0.1.0-win"
+        type: string
+      publish_release:
+        description: "Create / update a GitHub Release with the .vst3 .zip and checksum"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*-win*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build, Test & Package Windows VST3 (x64)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $ver = "${{ github.ref_name }}"
+            $pub = "true"
+            $pre = "false"
+          } else {
+            $ver = "${{ inputs.version }}".Trim()
+            if (-not $ver) { $ver = "v0.1.0-win" }
+            $pub = "${{ inputs.publish_release }}".ToLowerInvariant()
+            $pre = "${{ inputs.prerelease }}".ToLowerInvariant()
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publish=$pub" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$pre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release version: $ver (publish=$pub, prerelease=$pre)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "Windows/ui/package-lock.json"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust / V8 engine build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Windows/jsengine-v8/target
+          key: ${{ runner.os }}-v8-${{ hashFiles('Windows/jsengine-v8/Cargo.lock', 'Windows/jsengine-v8/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-v8-
+
+      - name: Cache Windows third-party SDKs (VST3 SDK, WebView2, headers)
+        uses: actions/cache@v4
+        with:
+          path: Windows/third_party
+          key: ${{ runner.os }}-third-party-${{ hashFiles('Windows/fetch-deps.ps1') }}
+
+      - name: Fetch Windows third-party dependencies
+        run: .\Windows\fetch-deps.ps1
+
+      - name: Build VST3 + Studio UI + Validate (Steinberg validator.exe)
+        run: .\Windows\build.ps1
+
+      - name: Run full Windows test suite (DSP, JS, Presets, Canvas, C++, MCP)
+        run: .\Windows\test.ps1
+
+      - name: Check optional Azure Artifact Signing configuration
+        id: signing
+        env:
+          SIGN_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          SIGN_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          SIGN_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          SIGN_TENANT: ${{ secrets.AZURE_TENANT_ID }}
+          SIGN_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
+          SIGN_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          $ready = ($env:SIGN_ENDPOINT -and $env:SIGN_ACCOUNT -and $env:SIGN_PROFILE -and $env:SIGN_TENANT -and $env:SIGN_CLIENT -and $env:SIGN_SECRET)
+          if ($ready) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Azure Artifact Signing secrets detected — will sign VST3 binary and install.ps1."
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Azure Artifact Signing secrets not configured — packaging unsigned VST3 bundle."
+          }
+
+      - name: Sign UniversalPlugin.vst3 and install.ps1 (Azure Artifact Signing)
+        if: steps.signing.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\build\win-cmake\VST3\Release\UniversalPlugin.vst3\Contents\x86_64-win\UniversalPlugin.vst3
+            ${{ github.workspace }}\Windows\install.ps1
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Package Windows VST3 release ZIP + SHA-256
+        run: .\Windows\package.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload Windows VST3 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniversalPlugin-Windows-x64-${{ steps.meta.outputs.version }}
+          path: |
+            dist/UniversalPlugin-Windows-x64-*.zip
+            dist/UniversalPlugin-Windows-x64-*.zip.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: "Universal Plug-In for Windows ${{ steps.meta.outputs.version }}"
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            Windows x64 VST3 build of [Ink & Switch's Universal Plug-In](https://github.com/inkandswitch/universal-plugin) with **Universal Studio** (Sound Canvas, Hardware Console, Inspiration Presets, Code Editor, Claude/Gemini Agent, and local MCP server).
+
+            ### Quick Install (Windows 10/11, 64-bit)
+            1. Download and unzip `UniversalPlugin-Windows-x64-${{ steps.meta.outputs.version }}.zip`.
+            2. Close Ableton Live (or your DAW).
+            3. Open PowerShell as **Administrator** in the unzipped folder and run:
+               ```powershell
+               powershell -ExecutionPolicy Bypass -File .\install.ps1
+               ```
+               *(Or manually copy `UniversalPlugin.vst3` into `C:\Program Files\Common Files\VST3\`.)*
+            4. Reopen Ableton Live → **Plug-Ins → VST3 → Ink & Switch (unofficial Windows port)**.
+
+            ### Verification
+            Built and validated automatically on `windows-2022` with Steinberg `validator.exe` (141/141) and the full DSP, JS runtime, Preset, Canvas, C++, and MCP test suites.
+          files: |
+            dist/UniversalPlugin-Windows-x64-*.zip
+            dist/UniversalPlugin-Windows-x64-*.zip.sha256
