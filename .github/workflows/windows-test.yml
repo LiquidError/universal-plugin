@@ -1,4 +1,4 @@
-# Builds the plug-in and runs every test on each pull request. It can't publish anything:
+# Builds the plug-in and runs the Windows tests on each pull request. It can't publish anything:
 # releases are made by windows-release.yml.
 name: Windows build and tests
 

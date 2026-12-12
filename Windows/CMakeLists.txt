@@ -29,6 +29,7 @@ set(UP_V8_WIN_LIBS
     crypt32
     ncrypt
     powrprof
+    synchronization  # WaitOnAddress, which Rust's standard library uses from some version after 1.92
 )
 
 # ---------------------------------------------------------------------------

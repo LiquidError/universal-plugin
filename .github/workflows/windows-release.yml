@@ -153,7 +153,7 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body: |
-            An unofficial Windows port of [Universal Plug-In](https://github.com/inkandswitch/universal-plugin) by Alex Warth at Ink & Switch, with **Universal Studio** added: a canvas for building beats, synths and effects, a console to play them from, ready-made sounds, a code editor, an agent that uses your own Claude or Gemini key, and a local MCP server.
+            [Universal Plug-In for Windows](https://github.com/LiquidError/universal-plugin) is an unofficial port of Universal Plug-In by Alex Warth at Ink & Switch, with **Universal Studio** added: a canvas for building beats, synths and effects, a console to play them from, ready-made sounds, a code editor, an agent that uses your own Claude or Gemini key, and a local MCP server.
 
             ### Quick Install (Windows 10/11, 64-bit)
             1. Download and unzip `UniversalPlugin-Windows-x64-${{ steps.meta.outputs.version }}.zip`.
@@ -166,7 +166,7 @@ jobs:
             4. Reopen Ableton Live → **Plug-Ins → VST3 → Ink & Switch (unofficial Windows port)**.
 
             ### Verification
-            Built on GitHub. It passed Steinberg's VST3 validator and all tests in this repository before it was published.
+            Built on GitHub. It passed Steinberg's VST3 validator and all Windows tests in this repository before it was published.
           files: |
             dist/UniversalPlugin-Windows-x64-*.zip
             dist/UniversalPlugin-Windows-x64-*.zip.sha256
