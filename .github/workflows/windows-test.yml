@@ -1,0 +1,68 @@
+# Builds the plug-in and runs every test on each pull request. It can't publish anything:
+# releases are made by windows-release.yml.
+name: Windows build and tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run of the one before.
+concurrency:
+  group: windows-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build and test (Windows x64)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "Windows/ui/package-lock.json"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The same keys as in windows-release.yml, so the two share their caches.
+      - name: Cache the V8 engine build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Windows/jsengine-v8/target
+          key: ${{ runner.os }}-v8-${{ hashFiles('Windows/jsengine-v8/Cargo.lock', 'Windows/jsengine-v8/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-v8-
+
+      - name: Cache the third-party SDKs
+        uses: actions/cache@v4
+        with:
+          path: Windows/third_party
+          key: ${{ runner.os }}-third-party-${{ hashFiles('Windows/fetch-deps.ps1') }}
+
+      - name: Download the third-party SDKs
+        run: .\Windows\fetch-deps.ps1
+
+      - name: Build, and run Steinberg's VST3 validator
+        run: .\Windows\build.ps1
+
+      - name: Run all tests
+        run: .\Windows\test.ps1

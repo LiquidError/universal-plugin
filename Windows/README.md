@@ -18,6 +18,8 @@ You need Git, Visual Studio 2022 with *Desktop development with C++*, CMake, Rus
 .\Windows\install.ps1
 ```
 
+GitHub does the same build and runs the same tests on every pull request (`windows-test.yml`).
+
 To work on the Studio UI in a browser, without a DAW or sound:
 
 ```powershell
