@@ -1086,9 +1086,10 @@
     var el = statMenuFor, isLib = el === libStatusEl, cls = el.dataset.cls || '';
     var text = el.querySelector('.ptext').textContent;
     var full = (isLib ? lib.error : (patch.error || patch.uiError)) || '';
+    var muted = / — muted until the next save$/.test(full);
     full = full.replace(/ — (previous version still running|the previous library is still running|the patch runs without it|muted until the next save)$/, '');
     var det;
-    if (cls === 'error') det = isLib ? 'The previous library is still running.' : 'The previous version keeps playing.';
+    if (cls === 'error') det = muted ? 'Muted until the next save.' : isLib ? 'The previous library is still running.' : 'The previous version keeps playing.';
     else if (STATE_NOTES[text]) det = STATE_NOTES[text];
     else if (isLib) det = libraryAbout() + (libText ? '\n' + libText : '');
     else det = [engineText, loadText].filter(Boolean).join('\n');
@@ -1100,7 +1101,7 @@
     h += '<hr>';
     if (isLib) h += item('libreload', ICON_RELOAD, 'Save, restart with default knobs', KEYS.reload, 'Save the library, then start the patch as if new: fresh state, knobs to their defaults.');
     else {   // with an error, starting over drops the version still playing: nothing new can start
-      var stops = cls === 'error' ? ' With this error, the sound stops until it\u2019s fixed.' : '';
+      var stops = cls === 'error' && !muted ? ' With this error, the sound stops until it\u2019s fixed.' : '';
       h += item('restart', ICON_RESTART, 'Restart', KEYS.restart, 'Save, then start from scratch: fresh state, knobs stay.' + stops) +
            item('reload', ICON_RELOAD, 'Restart with default knobs', KEYS.reload, 'Save, then start as if new: fresh state, knobs to their defaults.' + stops);
     }

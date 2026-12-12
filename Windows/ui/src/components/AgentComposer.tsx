@@ -220,6 +220,7 @@ export function AgentComposer({
                 <button
                   type="button"
                   className="popover-action-row"
+                  disabled={chat.busy}
                   onClick={() => {
                     clearChat();
                     setMenuOpen("none");

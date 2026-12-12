@@ -16,11 +16,24 @@ std::string wideToUtf8(const wchar_t* ws);
 std::string wideToUtf8(const std::wstring& ws);
 std::string pathToUtf8(const std::filesystem::path& p);
 std::filesystem::path pathFromUtf8(const std::string& s);
+// Where to write a file or folder before it moves to `p`: next to it, under a name no other instance
+// uses, in any process. The dot keeps it out of fingerprints and library copies.
+std::filesystem::path stagingPathFor(const std::filesystem::path& p);
+// Moves a finished file or folder to its place. Tries a few times: a virus scanner, an editor or a cloud
+// folder may hold a file for a moment.
+bool moveIntoPlace(const std::filesystem::path& from, const std::filesystem::path& to, bool replace);
 
 // String normalization & validation
 std::string trimStr(const std::string& s);
 std::string normalizeLF(const std::string& s);
 std::string stripCRLF(const std::string& s);
+// False if any of it can't be read. Doesn't keep other programs from replacing the file meanwhile.
+bool readWholeFile(const std::filesystem::path& p, std::string& out);
+// Text that isn't UTF-8, which JSON can't hold, read as Windows' own encoding. In a UTF-8 file with a
+// few wrong bytes only those are replaced.
+std::string ensureUtf8(const std::string& s);
+// In one pass, so `to` may contain `from`.
+std::string replaceAll(std::string s, const std::string& from, const std::string& to);
 
 // Strict identifier validators (blocks path traversal, UNC paths, injection)
 bool isHex12(const std::string& s);

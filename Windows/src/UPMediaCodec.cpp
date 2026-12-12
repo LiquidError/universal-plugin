@@ -33,7 +33,52 @@ namespace fs = std::filesystem;
 namespace up {
 
 static constexpr uint64_t kMaxMediaSamplesTotal = 64ULL * 1024 * 1024;
+static constexpr const char* kTooLong = "the file is too long: at most about 11 minutes in stereo at 48 kHz";
 static constexpr uint64_t kMaxMediaFileBytes = 256ULL * 1024 * 1024;
+
+// Decodes in pieces from `read(frames, interleaved)`, so a small file that unpacks to hours of sound is
+// refused before it has filled the memory. `known` is the file's own frame count, or 0. False only when
+// it's too long: a file that can't be read gives 0 frames.
+template <class Read>
+static bool readFrames(unsigned int channels, uint64_t known, Read read, MediaBuffer& out, std::string& err) {
+    const unsigned int outChannels = std::min(channels, 8u);
+    out.channels.assign(outChannels, {});
+    out.frames = 0;
+    if (channels == 0) return true;
+    const uint64_t most = kMaxMediaSamplesTotal / outChannels;
+    const uint64_t pieceFrames = std::max<uint64_t>(1, 65536 / channels);
+    std::vector<float> piece(static_cast<size_t>(pieceFrames * channels));
+    uint64_t total = 0;
+    bool fits = known <= most;
+    if (fits) for (auto& c : out.channels) c.reserve(static_cast<size_t>(known));
+    while (fits) {
+        const uint64_t got = read(pieceFrames, piece.data());
+        if (got == 0) break;
+        fits = total + got <= most;
+        if (!fits) break;
+        for (unsigned int c = 0; c < outChannels; c++) {
+            for (uint64_t i = 0; i < got; i++) out.channels[c].push_back(piece[static_cast<size_t>(i * channels + c)]);
+        }
+        total += got;
+    }
+    if (!fits) {
+        out.channels.clear();
+        err = kTooLong;
+        return false;
+    }
+    out.frames = static_cast<uint32_t>(total);
+    return true;
+}
+
+static bool readFlac(const uint8_t* data, size_t size, MediaBuffer& out, std::string& err) {
+    drflac* f = drflac_open_memory(data, size, nullptr);
+    if (!f) return true;
+    const bool fits = readFrames(f->channels, f->totalPCMFrameCount,
+                                 [&](uint64_t n, float* to) { return drflac_read_pcm_frames_f32(f, n, to); }, out, err);
+    if (f->sampleRate > 0) out.sampleRate = f->sampleRate;
+    drflac_close(f);
+    return fits;
+}
 
 static uint16_t readBE16(const uint8_t* p) {
     return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
@@ -91,7 +136,7 @@ static bool decodeIma4Aifc(const uint8_t* ssndData, size_t ssndBytes,
     unsigned int outChannels = std::min<unsigned int>(numChannels, 8u);
     uint64_t totalFrames = uint64_t(numGroups) * 64ULL;
     if (totalFrames > kMaxMediaSamplesTotal / outChannels) {
-        err = "decoded IMA4 exceeds 64M sample cap";
+        err = kTooLong;
         return false;
     }
 
@@ -227,25 +272,9 @@ static bool decodeAiffMemory(const std::vector<uint8_t>& raw, MediaBuffer& out, 
         size_t scanMax = std::min<size_t>(ssndBytes - 4, 64);
         for (size_t off = 0; off <= scanMax; off++) {
             if (std::memcmp(ssndData + off, "fLaC", 4) == 0) {
-                unsigned int fCh = 0, fSr = 0;
-                drflac_uint64 fFrames = 0;
-                float* inter = drflac_open_memory_and_read_pcm_frames_f32(
-                    ssndData + off, ssndBytes - off, &fCh, &fSr, &fFrames, nullptr);
-                if (inter && fCh > 0 && fFrames > 0) {
-                    unsigned int outCh = std::min(fCh, 8u);
-                    if (fFrames <= kMaxMediaSamplesTotal / outCh) {
-                        out.channels.assign(outCh, std::vector<float>(static_cast<size_t>(fFrames), 0.0f));
-                        for (uint64_t i = 0; i < fFrames; i++) {
-                            const size_t base = static_cast<size_t>(i * fCh);
-                            for (unsigned int c = 0; c < outCh; c++) out.channels[c][static_cast<size_t>(i)] = inter[base + c];
-                        }
-                        out.frames = static_cast<uint32_t>(fFrames);
-                        out.sampleRate = fSr > 0 ? static_cast<double>(fSr) : sampleRate;
-                        free(inter);
-                        return true;
-                    }
-                    free(inter);
-                }
+                out.sampleRate = sampleRate;
+                if (!readFlac(ssndData + off, ssndBytes - off, out, err)) return false;
+                if (out.frames > 0) return true;
                 break;
             }
         }
@@ -271,7 +300,7 @@ static bool decodeAiffMemory(const std::vector<uint8_t>& raw, MediaBuffer& out, 
     }
     unsigned int outChannels = std::min<unsigned int>(numChannels, 8u);
     if ((uint64_t)numSampleFrames > kMaxMediaSamplesTotal / outChannels) {
-        err = "decoded AIFF exceeds 64M sample cap";
+        err = kTooLong;
         return false;
     }
     const size_t bytesPerSample = sampleSize / 8;
@@ -396,13 +425,14 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
     unsigned int outChannels = std::min<unsigned int>(numCh, 8u);
     std::vector<std::vector<float>> chans(outChannels);
     uint64_t totalFrames = 0;
-    bool hitCap = false;
+    bool hitCap = false, failed = false;
 
     while (true) {
         DWORD flags = 0;
         IMFSample* sample = nullptr;
         HRESULT hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, &sample);
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+        failed = FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR);
+        if (failed || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
             if (sample) sample->Release();
             break;
         }
@@ -416,7 +446,7 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
                 size_t frames = len / (numCh * sizeof(float));
                 const float* fptr = reinterpret_cast<const float*>(ptr);
                 if ((totalFrames + frames) * outChannels > kMaxMediaSamplesTotal) {
-                    frames = (size_t)((kMaxMediaSamplesTotal / outChannels) - totalFrames);
+                    frames = 0;
                     hitCap = true;
                 }
                 for (unsigned int c = 0; c < outChannels; c++) {
@@ -439,6 +469,10 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
     }
 
     cleanup(reader, reqType, actualType);
+    if (failed || hitCap) {
+        err = failed ? "the file is damaged: it could not be read to its end" : kTooLong;
+        return false;
+    }
     if (totalFrames == 0) {
         err = "Media Foundation decoded 0 frames";
         return false;
@@ -504,10 +538,16 @@ bool decodeAudioFile(const fs::path& p, MediaBuffer& out, std::string& err) {
     bool looksFlac = (std::memcmp(magic, "fLaC", 4) == 0);
     bool looksWav  = (std::memcmp(magic, "RIFF", 4) == 0 || std::memcmp(magic, "RF64", 4) == 0);
 
+    std::string raw;  // read first: a file that stays open while it's decoded can't be replaced
+    const auto readFile = [&] {
+        if (readWholeFile(p, raw)) return true;
+        err = "the file could not be read: another program may have it open";
+        return false;
+    };
+
     if (looksAiff || ext == ".aif" || ext == ".aiff" || ext == ".aifc") {
-        std::ifstream f(p, std::ios::binary);
-        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (decodeAiffMemory(raw, out, err)) return true;
+        if (!readFile()) return false;
+        if (decodeAiffMemory(std::vector<uint8_t>(raw.begin(), raw.end()), out, err)) return true;
         std::string mfErr;
         if (decodeViaMediaFoundation(p, out, mfErr)) {
             err.clear();
@@ -516,64 +556,41 @@ bool decodeAudioFile(const fs::path& p, MediaBuffer& out, std::string& err) {
         return false;
     }
 
-    unsigned int srcChannels = 0, sr = 0;
-    uint64_t totalFrames = 0;
-    float* interleaved = nullptr;
-
+    out = {};
+    out.sampleRate = 48000.0;
     if (ext == ".mp3" && !looksWav && !looksFlac) {
-        std::ifstream f(p, std::ios::binary);
-        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        drmp3_config cfg{};
-        drmp3_uint64 frames = 0;
-        if (!raw.empty()) {
-            interleaved = drmp3_open_memory_and_read_pcm_frames_f32(raw.data(), raw.size(), &cfg, &frames, nullptr);
+        if (!readFile()) return false;
+        drmp3 mp3{};
+        if (drmp3_init_memory(&mp3, raw.data(), raw.size(), nullptr)) {
+            if (mp3.sampleRate > 0) out.sampleRate = mp3.sampleRate;
+            const bool fits = readFrames(mp3.channels, 0,
+                                         [&](uint64_t n, float* to) { return drmp3_read_pcm_frames_f32(&mp3, n, to); }, out, err);
+            drmp3_uninit(&mp3);
+            if (!fits) return false;
         }
-        srcChannels = cfg.channels;
-        sr = cfg.sampleRate;
-        totalFrames = frames;
     } else if (looksFlac || ext == ".flac") {
-        std::ifstream f(p, std::ios::binary);
-        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        drflac_uint64 frames = 0;
-        if (!raw.empty()) {
-            interleaved = drflac_open_memory_and_read_pcm_frames_f32(raw.data(), raw.size(), &srcChannels, &sr, &frames, nullptr);
-        }
-        totalFrames = frames;
+        if (!readFile() || !readFlac(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), out, err)) return false;
     } else if (looksWav || ext == ".wav") {
-        drwav_uint64 frames = 0;
-        interleaved = drwav_open_file_and_read_pcm_frames_f32_w(p.c_str(), &srcChannels, &sr, &frames, nullptr);
-        totalFrames = frames;
-    }
-
-    if (!interleaved || srcChannels == 0 || totalFrames == 0) {
-        if (interleaved) free(interleaved);
-        std::string mfErr;
-        if (decodeViaMediaFoundation(p, out, mfErr)) {
-            err.clear();
-            return true;
-        }
-        err = "could not decode audio file (supports WAV, AIFF, FLAC, MP3, M4A)";
-        return false;
-    }
-
-    unsigned int outChannels = std::min(srcChannels, 8u);
-    if (totalFrames > kMaxMediaSamplesTotal / outChannels) {
-        free(interleaved);
-        err = "decoded audio exceeds 64M sample cap";
-        return false;
-    }
-
-    out.channels.assign(outChannels, std::vector<float>((size_t)totalFrames, 0.0f));
-    for (uint64_t i = 0; i < totalFrames; i++) {
-        const size_t base = (size_t)(i * srcChannels); // preserve original interleaved stride
-        for (unsigned int c = 0; c < outChannels; c++) {
-            out.channels[c][(size_t)i] = interleaved[base + c];
+        if (!readFile()) return false;
+        drwav wav{};
+        if (drwav_init_memory(&wav, raw.data(), raw.size(), nullptr)) {
+            if (wav.sampleRate > 0) out.sampleRate = wav.sampleRate;
+            const bool fits = readFrames(wav.channels, wav.totalPCMFrameCount,
+                                         [&](uint64_t n, float* to) { return drwav_read_pcm_frames_f32(&wav, n, to); }, out, err);
+            drwav_uninit(&wav);
+            if (!fits) return false;
         }
     }
-    out.frames = (uint32_t)totalFrames;
-    out.sampleRate = sr > 0 ? (double)sr : 48000.0;
-    free(interleaved);
-    return true;
+    if (out.frames > 0) return true;
+
+    std::string mfErr;
+    if (decodeViaMediaFoundation(p, out, mfErr)) {
+        err.clear();
+        return true;
+    }
+    // Windows can't read this kind, or the file itself is the problem (too long, damaged).
+    err = mfErr.rfind("Media Foundation", 0) == 0 ? "could not decode audio file (supports WAV, AIFF, FLAC, MP3, M4A)" : mfErr;
+    return false;
 }
 
 bool encodeFloatWavFile(const fs::path& p,
@@ -590,8 +607,7 @@ bool encodeFloatWavFile(const fs::path& p,
 
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
-    fs::path tmp = p;
-    tmp += L".tmp";
+    const fs::path tmp = stagingPathFor(p);
 
     drwav_data_format fmt{};
     fmt.container = drwav_container_riff;
@@ -614,12 +630,14 @@ bool encodeFloatWavFile(const fs::path& p,
     drwav_uint64 written = drwav_write_pcm_frames(&wav, frames, inter.data());
     drwav_uninit(&wav);
 
-    if (written != frames) {
+    // The last part is written when the file closes, and that can't be asked whether it failed.
+    const uint64_t size = fs::file_size(tmp, ec);
+    if (written != frames || ec || size < uint64_t(frames) * channels.size() * sizeof(float)) {
         fs::remove(tmp, ec);
         err = "short write while saving WAV file";
         return false;
     }
-    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!moveIntoPlace(tmp, p, true)) {
         fs::remove(tmp, ec);
         err = "could not atomically move WAV file into place";
         return false;

@@ -39,8 +39,9 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
   const [surface, setSurface] = useState<"piano" | "pads">("pads");
   const [scale, setScale] = useState<"minor" | "major" | "penta" | "chromatic">("minor");
   const [modWheel, setModWheel] = useState<number>(0);
-  const heldKeyMap = useRef<Map<string, number>>(new Map());
-  const pointerNote = useRef<number | null>(null);
+  const held = useRef<Map<string | number, number>>(new Map()); // a computer key or a pointer -> its note
+  const latchNow = useRef(latch);
+  latchNow.current = latch;
 
   const baseMidi = (octave + 1) * 12;
 
@@ -52,10 +53,36 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
     sendMidi(0x90, midi, velocity);
   };
 
-  const triggerOff = (midi: number) => {
-    if (latch) return;
-    sendMidi(0x80, midi, 0);
+  const press = (e: React.PointerEvent<HTMLElement>, midi: number, velocity: number) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    held.current.set(e.pointerId, midi);
+    triggerOn(midi, velocity);
   };
+
+  useEffect(() => {
+    const release = (by: string | number) => {
+      const midi = held.current.get(by);
+      if (midi === undefined) return;
+      held.current.delete(by);
+      if (!latchNow.current) sendMidi(0x80, midi, 0);
+    };
+    // The release never arrives once another view or another window has taken over.
+    const releaseAll = () => [...held.current.keys()].forEach(release);
+    const onKeyUp = (e: KeyboardEvent) => release(e.key.toLowerCase());
+    const onPointerEnd = (e: PointerEvent) => release(e.pointerId);
+
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
+    window.addEventListener("blur", releaseAll);
+    return () => {
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
+      window.removeEventListener("blur", releaseAll);
+      releaseAll();
+    };
+  }, []);
 
   useEffect(() => {
     const isTypingTarget = (el: EventTarget | null) => {
@@ -69,29 +96,16 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
       const k = e.key.toLowerCase();
       if (k in QWERTY_OFFSETS) {
         const midi = baseMidi + QWERTY_OFFSETS[k];
-        if (!heldKeyMap.current.has(k)) {
-          heldKeyMap.current.set(k, midi);
+        if (!held.current.has(k)) {
+          held.current.set(k, midi);
           sendMidi(0x90, midi, 102);
         }
       }
     };
 
-    const onKeyUp = (e: KeyboardEvent) => {
-      const k = e.key.toLowerCase();
-      const midi = heldKeyMap.current.get(k);
-      if (midi !== undefined) {
-        heldKeyMap.current.delete(k);
-        if (!latch) sendMidi(0x80, midi, 0);
-      }
-    };
-
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-    };
-  }, [baseMidi, latch]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [baseMidi]);
 
   const whiteKeys: number[] = [];
   const blackKeys: { midi: number; leftPct: number; widthPct: number }[] = [];
@@ -179,18 +193,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
                   type="button"
                   className={`hw-pad${p.isRoot ? " root" : ""}${active ? " active" : ""}`}
                   style={{ ["--mode" as string]: p.isRoot ? "var(--chart-3)" : scaleInfo.color }}
-                  onPointerDown={(e) => {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    pointerNote.current = p.midi;
-                    triggerOn(p.midi, 108);
-                  }}
-                  onPointerUp={(e) => {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                    if (pointerNote.current === p.midi) {
-                      pointerNote.current = null;
-                      triggerOff(p.midi);
-                    }
-                  }}
+                  onPointerDown={(e) => press(e, p.midi, 108)}
                 >
                   <span>{noteName(p.midi)}</span>
                   <small>{idx + 1}</small>
@@ -206,14 +209,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
                 <div
                   key={midi}
                   className={`hw-white-key${active ? " active" : ""}`}
-                  onPointerDown={(e) => {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    triggerOn(midi, 100);
-                  }}
-                  onPointerUp={(e) => {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                    triggerOff(midi);
-                  }}
+                  onPointerDown={(e) => press(e, midi, 100)}
                 >
                   {midi % 12 === 0 ? noteName(midi) : ""}
                 </div>
@@ -226,16 +222,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
                   key={bk.midi}
                   className={`hw-black-key${active ? " active" : ""}`}
                   style={{ left: `${bk.leftPct}%`, width: `${bk.widthPct}%` }}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    triggerOn(bk.midi, 104);
-                  }}
-                  onPointerUp={(e) => {
-                    e.stopPropagation();
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                    triggerOff(bk.midi);
-                  }}
+                  onPointerDown={(e) => press(e, bk.midi, 104)}
                 />
               );
             })}

@@ -69,7 +69,7 @@ Run-UprenderTest -File "Extension/Resources/empty-library/new-effect.js" -ArgLin
 Write-Host "==> uprender: $pass passed, $fail failed"
 
 Write-Host "==> JS runtime tests (node --test)"
-& node --test tests/js/*.test.js
+& node --test (Get-ChildItem "$root\tests\js" -Filter *.test.js).FullName
 if ($LASTEXITCODE -ne 0) { $fail++ }
 
 $presetTest = "$root\Windows\tests\test_presets.mjs"
@@ -85,6 +85,10 @@ if (Test-Path $canvasTest) {
     & node $canvasTest
     if ($LASTEXITCODE -ne 0) { $fail++ }
 }
+
+Write-Host "==> Audio engine tests (cargo test)"
+& cargo test --release --manifest-path "$root\Windows\jsengine-v8\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { $fail++ }
 
 $winTests = "$root\build\up_win_tests.exe"
 if (Test-Path $winTests) {

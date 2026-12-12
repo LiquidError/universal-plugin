@@ -12,8 +12,11 @@
 #include <bcrypt.h>
 #include <dpapi.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -92,6 +95,57 @@ std::string normalizeLF(const std::string& s) {
         }
     }
     return out;
+}
+
+std::filesystem::path stagingPathFor(const std::filesystem::path& p) {
+    static std::atomic<uint32_t> next{0};
+    return p.parent_path() / (L"." + p.filename().wstring() + L"." + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                              std::to_wstring(next.fetch_add(1)) + L".tmp");
+}
+
+bool moveIntoPlace(const std::filesystem::path& from, const std::filesystem::path& to, bool replace) {
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    for (int tries = 0; !MoveFileExW(from.c_str(), to.c_str(), flags); tries++) {
+        const DWORD e = GetLastError();
+        if (tries == 4 || (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED && e != ERROR_LOCK_VIOLATION)) return false;
+        Sleep(30);
+    }
+    return true;
+}
+
+bool readWholeFile(const std::filesystem::path& p, std::string& out) {
+    out.clear();
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(h, &size)) out.reserve(static_cast<size_t>(size.QuadPart));
+    std::vector<char> piece(256 * 1024);
+    DWORD got = 0;
+    BOOL ok = TRUE;
+    while ((ok = ReadFile(h, piece.data(), static_cast<DWORD>(piece.size()), &got, nullptr)) && got > 0) out.append(piece.data(), got);
+    CloseHandle(h);
+    if (!ok) out.clear();
+    return ok;
+}
+
+std::string ensureUtf8(const std::string& s) {
+    const int len = static_cast<int>(s.size());
+    if (s.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), len, nullptr, 0) > 0) return s;
+    const auto decode = [&](UINT page) {
+        std::wstring w(static_cast<size_t>(std::max(MultiByteToWideChar(page, 0, s.data(), len, nullptr, 0), 0)), L'\0');
+        if (!w.empty()) MultiByteToWideChar(page, 0, s.data(), len, w.data(), static_cast<int>(w.size()));
+        return w;
+    };
+    const std::wstring w = decode(CP_UTF8);
+    const bool mostlyUtf8 = std::any_of(w.begin(), w.end(), [](wchar_t c) { return c > 0x7F && c != 0xFFFD; });
+    return wideToUtf8(mostlyUtf8 ? w : decode(CP_ACP));
+}
+
+std::string replaceAll(std::string s, const std::string& from, const std::string& to) {
+    if (from.empty()) return s;
+    for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size()) s.replace(pos, from.size(), to);
+    return s;
 }
 
 std::string stripCRLF(const std::string& s) {

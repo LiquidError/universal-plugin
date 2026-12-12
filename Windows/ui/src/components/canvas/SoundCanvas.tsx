@@ -65,6 +65,7 @@ import {
 import {
   clearChat,
   getProbesRevision,
+  forgetImportError,
   importMediaSample,
   liveProbes,
   previewSampleFile,
@@ -273,6 +274,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     const imp = studio.lastImportedMedia;
     if (imp && imp.seq > lastImportSeq) {
       lastImportSeq = imp.seq;
+      if (imp.meta?.error) return;
       bindImportedSampleToCanvas(
         imp.name,
         imp.nodeId || undefined,
@@ -1348,6 +1350,8 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       const pitch = Number(p.pitch ?? 0);
       const start = Number(p.start ?? 0);
       const meta = file ? studio.mediaMeta[file] : undefined;
+      const lastImport = studio.lastImportedMedia;
+      const failedImport = lastImport?.meta?.error && lastImport.nodeId === node.id ? lastImport : null;
       const isPreviewingThis =
         Boolean(file) &&
         Boolean(studio.samplePreview?.playing) &&
@@ -1389,7 +1393,10 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
             <select
               className="cnode-select"
               value={file}
-              onChange={(e) => setNodeParam(node.id, "file", e.target.value)}
+              onChange={(e) => {
+                forgetImportError(node.id);
+                setNodeParam(node.id, "file", e.target.value);
+              }}
               aria-label="Choose imported audio sample"
             >
               <option value="">
@@ -1418,6 +1425,14 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
               </button>
             )}
           </div>
+
+          {failedImport && (
+            <div className="csample-status error" role="alert">
+              <span>
+                {failedImport.name}: {failedImport.meta?.error}
+              </span>
+            </div>
+          )}
 
           {meta && (
             <div className={`csample-status${meta.error ? " error" : ""}`}>
@@ -1831,7 +1846,11 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
           <LibrarySidebar
             activeTab={libraryTab}
             onTabChange={setLibraryTab}
-            targetSampleNodeId={sampleTargetNodeId}
+            targetSampleNodeId={
+              doc.sections.some((s) => s.nodes.some((n) => n.id === sampleTargetNodeId))
+                ? sampleTargetNodeId
+                : undefined
+            }
             onClose={() => {
               setLibraryOpen(false);
               setSampleTargetNodeId(undefined);

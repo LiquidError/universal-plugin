@@ -13,10 +13,12 @@ import { CANVAS_ENGINE } from "./dspEngine";
 /**
  * One sounding block. `a` and `b` are the blocks wired into its inputs (indices into the section's
  * `nodes`, which are in signal order). `key` names its memory: the Nth block of a type has the same
- * key in every section, so a drum tail or an echo rings on when Full Song moves to the next one.
+ * key in every section, so a drum tail or an echo rings on when Full Song moves to the next one. `id`
+ * is the block on the canvas, which keeps its memory when an edit gives it another key.
  */
 interface CompiledNode {
   type: NodeType;
+  id: string;
   key: string;
   a: number[];
   b: number[];
@@ -216,6 +218,7 @@ function compileSection(sec: CanvasSection): CompiledSection {
     const grid = n.type === "beat" ? n : gridInto(n.id);
     return {
       type: n.type,
+      id: n.id,
       key: n.type + nth,
       a: sources(n.id, n.type === "beat" ? ["kickIn"] : ["inA"]),
       b: sources(n.id, ["inB"]),

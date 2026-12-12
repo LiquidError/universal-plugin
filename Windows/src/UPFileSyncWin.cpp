@@ -89,35 +89,35 @@ LibraryRef LibraryRef::fromJson(const json& j) {
 }
 
 bool FileSyncWin::readTextFile(const fs::path& p, std::string& out) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    out = normalizeLF(ss.str());
+    std::string raw;
+    if (!readWholeFile(p, raw)) return false;
+    out = normalizeLF(ensureUtf8(raw));
     return true;
 }
 
-bool FileSyncWin::writeTextFile(const fs::path& p, const std::string& text) {
+// Whether the file is gone, and not only locked by another program for a moment.
+static bool isMissing(const fs::path& p) {
+    std::error_code ec;
+    return !fs::exists(p, ec) && !ec;
+}
+
+bool FileSyncWin::writeTextFile(const fs::path& p, const std::string& text, bool replace) {
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
-    fs::path tmp = p;
-    tmp += L".tmp";
+    fs::path tmp = stagingPathFor(p);
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return false;
         f.write(text.data(), (std::streamsize)text.size());
-        f.flush();
+        f.close();
         if (!f) {
-            f.close();
             fs::remove(tmp, ec);
             return false;
         }
     }
-    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    if (moveIntoPlace(tmp, p, replace)) return true;
+    fs::remove(tmp, ec);
+    return false;
 }
 
 std::string FileSyncWin::fingerprintShort(const fs::path& dir) {
@@ -126,20 +126,24 @@ std::string FileSyncWin::fingerprintShort(const fs::path& dir) {
     return std::string(hex, UP_FINGERPRINT_SHORT);
 }
 
-static bool copyDirRecursive(const fs::path& src, const fs::path& dst, bool skipMeta = false) {
+static bool copyDirRecursive(const fs::path& src, const fs::path& dst, bool skipMeta = false,
+                             fs::copy_options existing = fs::copy_options::overwrite_existing) {
     std::error_code ec;
     if (!fs::exists(src, ec)) return false;
     fs::create_directories(dst, ec);
-    for (auto& ent : fs::directory_iterator(src, ec)) {
+    if (ec) return false;
+    fs::directory_iterator entries(src, ec);
+    if (ec) return false;
+    for (auto& ent : entries) {
         auto name = pathToUtf8(ent.path().filename());
         if (!name.empty() && name[0] == '.') continue;
         if (skipMeta && (name == "name.txt" || name == "origin.txt")) continue;
         if (ent.is_symlink(ec)) continue;
         auto target = dst / ent.path().filename();
         if (ent.is_directory(ec)) {
-            if (!copyDirRecursive(ent.path(), target, false)) return false;
+            if (!copyDirRecursive(ent.path(), target, false, existing)) return false;
         } else if (ent.is_regular_file(ec)) {
-            fs::copy_file(ent.path(), target, fs::copy_options::overwrite_existing, ec);
+            fs::copy_file(ent.path(), target, existing, ec);
             if (ec) return false;
         }
     }
@@ -216,14 +220,19 @@ void FileSyncWin::installBundledDefaultLocked() {
     defaultFp_ = fingerprintShort(bundledDefault_);
     if (defaultFp_.empty()) return;
 
-    fs::path dst = root_ / "library-versions" / "default" / defaultFp_;
-    if (!fs::exists(dst, ec)) {
-        if (copyDirRecursive(bundledDefault_, dst, false)) {
-            writeTextFile(dst / "name.txt", "Default\n");
-            writeTextFile(dst / "origin.txt", "shipped with Universal Plug-In (Windows)\n");
-            notes_.push_back("installed default library version " + defaultFp_);
-        }
+    const fs::path versions = root_ / "library-versions" / "default", dst = versions / defaultFp_;
+    if (fs::exists(dst, ec)) {
+        // An earlier version copied straight into place, so a copy that stopped halfway can be there.
+        if (fingerprintShort(dst) != defaultFp_) copyDirRecursive(bundledDefault_, dst, false, fs::copy_options::skip_existing);
+        return;
     }
+    const fs::path staging = stagingPathFor(dst);
+    if (copyDirRecursive(bundledDefault_, staging, false) &&
+        writeTextFile(staging / "name.txt", "Default\n") &&
+        writeTextFile(staging / "origin.txt", "shipped with Universal Plug-In (Windows)\n")) {
+        if (moveIntoPlace(staging, dst, false)) notes_.push_back("installed default library version " + defaultFp_);
+    }
+    fs::remove_all(staging, ec);  // what is left if it failed, or another instance was first
 }
 
 ResolvedLibrary FileSyncWin::makeFrozenResolved(const std::string& id, const std::string& fp,
@@ -308,6 +317,7 @@ void FileSyncWin::setLibraryRef(const LibraryRef& ref) {
     if (isHex12(ref.fp)) clean.fp = ref.fp;
     libraryRef_ = clean;
     library_ = resolveLibraryLocked(libraryRef_);
+    lastLibraryContent_.clear();  // the previous library's
     lastLibraryContent_ = readLibrary();
     lastExampleNames_ = exampleFileNamesLocked();
 }
@@ -319,7 +329,9 @@ std::string FileSyncWin::stampLineFor(const ResolvedLibrary& lib) {
 
 std::string FileSyncWin::libraryStampLine() const {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    return stampLineFor(library_);
+    if (library_.ref.id == libraryRef_.id) return stampLineFor(library_);
+    // Its library isn't there now. The patch goes on asking for it, so it's used again once it's back.
+    return "// @library: " + libraryRef_.id + (libraryRef_.fp.empty() ? "" : " " + libraryRef_.fp) + " (not found)";
 }
 
 LibraryRef FileSyncWin::parseLibraryStamp(const std::string& source) {
@@ -384,8 +396,7 @@ std::string FileSyncWin::cleanLibraryName(const std::string& raw) {
 std::string FileSyncWin::readLibrary() const {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     std::string s;
-    readTextFile(library_.codePath(), s);
-    return s;
+    return readTextFile(library_.codePath(), s) ? s : lastLibraryContent_;
 }
 
 bool FileSyncWin::writeLibrarySource(const std::string& source) {
@@ -484,17 +495,23 @@ std::string FileSyncWin::createLibraryNamed(const std::string& rawName) {
     if (!available_) return {};
     std::string name = cleanLibraryName(rawName);
     if (name.empty()) return {};
-    std::string id = makeUuidLower();
-    fs::path dir = root_ / "libraries" / id;
     std::error_code ec;
-    fs::create_directories(dir / "examples", ec);
-    if (fs::exists(emptyLibrary_, ec)) {
-        copyDirRecursive(emptyLibrary_, dir, true);
-    } else {
-        writeTextFile(dir / "library.js", "// " + name + "\n");
+    return addLibraryLocked(name, fs::exists(emptyLibrary_, ec) ? emptyLibrary_ : fs::path());
+}
+
+// The folder gets its place only when everything is in it. `from` empty: a library with nothing in it.
+std::string FileSyncWin::addLibraryLocked(const std::string& name, const fs::path& from) {
+    const std::string id = makeUuidLower();
+    const fs::path dst = root_ / "libraries" / id, staging = stagingPathFor(dst);
+    std::error_code ec;
+    bool ok = from.empty() ? writeTextFile(staging / "library.js", "// " + name + "\n") : copyDirRecursive(from, staging, true);
+    ok = ok && writeTextFile(staging / "name.txt", name + "\n");
+    if (ok) {
+        fs::create_directories(staging / "examples", ec);
+        ok = moveIntoPlace(staging, dst, false);
     }
-    writeTextFile(dir / "name.txt", name + "\n");
-    return id;
+    if (!ok) fs::remove_all(staging, ec);
+    return ok ? id : "";
 }
 
 std::string FileSyncWin::copyLibraryNamed(const std::string& rawName) {
@@ -502,11 +519,7 @@ std::string FileSyncWin::copyLibraryNamed(const std::string& rawName) {
     if (!available_) return {};
     std::string name = cleanLibraryName(rawName);
     if (name.empty()) return {};
-    std::string id = makeUuidLower();
-    fs::path dir = root_ / "libraries" / id;
-    if (!copyDirRecursive(library_.folder, dir, true)) return {};
-    writeTextFile(dir / "name.txt", name + "\n");
-    return id;
+    return addLibraryLocked(name, library_.folder);
 }
 
 bool FileSyncWin::renameLibrary(const std::string& id, const std::string& rawName) {
@@ -537,13 +550,8 @@ bool FileSyncWin::deleteLibrary(const std::string& id) {
         dst = backupDir / (slug + "-" + id);
     }
 
-    fs::rename(dir, dst, ec);
-    if (ec) {
-        ec.clear();
-        if (!copyDirRecursive(dir, dst, false)) return false; // never remove original if backup copy failed
-        fs::remove_all(dir, ec);
-        if (ec) return false;
-    }
+    // Moved whole or left alone: copying and then deleting could stop halfway at a file that's in use.
+    if (!moveIntoPlace(dir, dst, false)) return false;
     if (library_.ref.id == id) {
         setLibraryRef(LibraryRef{"default", ""});
     }
@@ -606,6 +614,11 @@ std::vector<std::string> FileSyncWin::patchNames() const {
     return out;
 }
 
+bool FileSyncWin::patchIsMissing(const std::string& name) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return !available_ || !isValidPatchPath(name) || isMissing(patchPathForLocked(name));
+}
+
 bool FileSyncWin::readPatch(const std::string& name, std::string& out) const {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!available_ || !isValidPatchPath(name)) return false;
@@ -629,7 +642,10 @@ bool FileSyncWin::createPatch(const std::string& name, const std::string& source
     fs::path p = root_ / "patches" / pathFromUtf8(name);
     std::error_code ec;
     if (fs::exists(p, ec)) return false;
-    return writePatch(name, source);
+    std::string norm = normalizeLF(source);
+    if (!writeTextFile(p, norm, false)) return false;  // another instance may have made it since
+    if (name == linkedPatch_) lastLinkedContent_ = norm;
+    return true;
 }
 
 std::string FileSyncWin::keepPatch(const std::string& source) {
@@ -651,6 +667,7 @@ std::string FileSyncWin::keepPatch(const std::string& source) {
         std::string name = title + (n > 1 ? " " + std::to_string(n) : "") + ".js", existing;
         if (createPatch(name, source)) return name;
         if (readPatch(name, existing) && normalizeLF(existing) == norm) return name;
+        if (isMissing(root_ / "patches" / pathFromUtf8(name))) return {};  // can't write there at all
     }
     return {};
 }
@@ -667,7 +684,7 @@ std::string FileSyncWin::setPatchAside(const std::string& source) {
 bool FileSyncWin::deletePatch(const std::string& name) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!available_ || !isValidFileName(name)) return false;
-    snapshotPatch(name);
+    if (snapshotPatch(name).empty()) return false;  // it could not be brought back
     std::error_code ec;
     bool ok = fs::remove(root_ / "patches" / pathFromUtf8(name), ec);
     if (ok && linkedPatch_ == name) {
@@ -958,7 +975,7 @@ void FileSyncWin::refreshSnapshotsLocked() {
     }
 }
 
-void FileSyncWin::pollChanges() {
+void FileSyncWin::pollChanges(uint64_t everyMs) {
     bool fireLinked = false, linkedRemoved = false;
     std::string linkedSrc;
     bool fireLib = false;
@@ -972,7 +989,7 @@ void FileSyncWin::pollChanges() {
         std::lock_guard<std::recursive_mutex> lk(mu_);
         if (!available_) return;
         uint64_t now = GetTickCount64();
-        if (now - lastPollMs_ < 1500) return;
+        if (now - lastPollMs_ < everyMs) return;
         lastPollMs_ = now;
 
         if (!linkedPatch_.empty()) {
@@ -983,14 +1000,19 @@ void FileSyncWin::pollChanges() {
                     fireLinked = true;
                     linkedSrc = cur;
                 }
-            } else {
+            } else if (isMissing(patchPathForLocked(linkedPatch_))) {
                 lastLinkedContent_.clear();
                 fireLinked = true;
                 linkedRemoved = true;
             }
         }
 
-        std::string curLib = readLibrary();
+        // Deleted, maybe in another instance, or back again after that
+        if (isMissing(library_.codePath()) || library_.ref.id != libraryRef_.id) {
+            ResolvedLibrary now = resolveLibraryLocked(libraryRef_);
+            if (!isMissing(now.codePath())) library_ = std::move(now);
+        }
+        std::string curLib = readLibrary();  // the content it last had, when it can't be read now
         if (curLib != lastLibraryContent_) {
             lastLibraryContent_ = curLib;
             fireLib = true;

@@ -31,7 +31,7 @@ npm --prefix Windows/ui run dev
 
 | Path | What it is |
 |---|---|
-| `jsengine-v8/` | The JavaScript engine: V8 behind the same C interface as the macOS engine (`Extension/Sources/JSEngine.h`), with a watchdog that stops endless loops |
+| `jsengine-v8/` | The JavaScript engine: V8 behind the same C interface as the macOS engine (`Extension/Sources/JSEngine.h`), with a watchdog that stops endless loops and patches that fill the memory |
 | `src/` | The VST3 plug-in, its WebView2 window, files and samples, the agent and the local control server |
 | `ui/` | Universal Studio (React). The canvas is in `ui/src/canvas/` and `ui/src/components/canvas/` |
 | `mcp/` | The MCP server |

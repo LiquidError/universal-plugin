@@ -49,6 +49,8 @@ function init() {
     state.canvasGraph = true;
     state.canvasSr = sr;
     state.blocks = {};
+    state.owners = {};     // section and block on the canvas -> its memory
+    state.section = "";    // the section that plays
     state.clocks = {};
     state.running = false;
     state.song = false;
@@ -70,6 +72,7 @@ function init() {
     state.rms = 0; state.waveIdx = 0; state.waveSkip = 0;
     state.midiFreq = 0; state.midiEnv = 0; state.midiPhase = 0;
   }
+  assignMemory();
   for (const s of SECTIONS) {
     for (const c of s.clocks) {
       // A rhythm added while playing joins at the next step.
@@ -77,10 +80,32 @@ function init() {
       c.nodes = [];
     }
     for (const n of s.nodes) {
-      n.mem = state.blocks[n.key] || (state.blocks[n.key] = MEMORY[n.type]());
+      n.mem = state.blocks[n.key];
       n.render = RENDER[n.type];
       n.L = 0; n.R = 0;
       s.clocks[n.clock].nodes.push(n);
+    }
+  }
+}
+
+// Gives every key its memory. An edit can give a block another key (the second Kick Lab becomes the
+// first), and it goes on sounding with the memory it had. The section that plays goes first.
+function assignMemory() {
+  const before = state.blocks, owners = state.owners || {}; // none yet: an earlier version saved it
+  const blocks = state.blocks = {}, taken = new Set();
+  state.owners = {};
+  const take = (key, mem) => {
+    if (blocks[key] || !mem || taken.has(mem)) return;
+    blocks[key] = mem;
+    taken.add(mem);
+  };
+  const ownerOf = (s, n) => s.id + "/" + n.id;
+  const order = SECTIONS.slice().sort((a, b) => (b.id === state.section) - (a.id === state.section));
+  for (const s of order) for (const n of s.nodes) take(n.key, owners[ownerOf(s, n)]);
+  for (const s of order) {
+    for (const n of s.nodes) {
+      take(n.key, before[n.key]);
+      state.owners[ownerOf(s, n)] = blocks[n.key] || (blocks[n.key] = MEMORY[n.type]());
     }
   }
 }
@@ -215,6 +240,7 @@ function runTransport() {
   if (!fullSong) state.secIdx = ACTIVE_SECTION_DEFAULT;
   else if (state.secIdx >= SECTIONS.length) state.secIdx = 0;
   sec = SECTIONS[state.secIdx];
+  state.section = sec.id;
 
   const wasHost = state.hostPlaying;
   if (!TRANSPORT) {

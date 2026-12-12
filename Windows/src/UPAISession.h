@@ -53,7 +53,8 @@ public:
 
     void restoreState(const std::string& persistedJson);
     void sendPrompt(const std::string& userText);
-    void cancel(); // non-blocking cancel (safe on UI thread — never deadlocks with canvas_act)
+    void cancel();
+    bool cancelled() const { return cancelToken_.isCancelled(); } // only signals, so it's safe on the UI thread while canvas_act waits for it
     void stop();
     void clear();
     void revertFile(const std::string& file, const std::string& code);
@@ -83,6 +84,9 @@ private:
     std::string buildSystemPrompt() const;
     std::string buildContextBlock() const;
     void persistLocked();
+    // Whether the turn still belongs to the conversation that is loaded. Not after restoreState().
+    bool turnIsCurrentLocked() const { return turnConversation_ == conversation_; }
+    void noteWrite(const std::string& toolId, nlohmann::json note);
 
     AISessionHost host_;
     std::string guide_;
@@ -94,6 +98,8 @@ private:
     bool showThinking_ = true;
     std::vector<nlohmann::json> messages_;
     nlohmann::json meta_ = nlohmann::json::object();
+    uint64_t conversation_ = 0;
+    uint64_t turnConversation_ = 0;
 
     std::atomic<bool> busy_{false};
     HttpCancelToken cancelToken_;

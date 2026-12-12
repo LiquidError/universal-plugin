@@ -27,6 +27,7 @@ pub extern "C" fn JSEngineCreate() -> *mut JSEngine {
         ctx_usable: false,
         process_valid: false,
         needs_rebuild: false,
+        muted: false,
         allocated: false,
         ctx_compiles: 0,
         load_recent: AtomicU32::new(0),
@@ -46,7 +47,7 @@ pub extern "C" fn JSEngineCreate() -> *mut JSEngine {
         midi_count: 0,
         staging_decls: [JSEParamDecl::default(); JSE_MAX_PARAMS],
         decls_open: false,
-        staging_values_changed: false,
+        staging_values: [0.0; JSE_MAX_PARAMS],
         prev_names: std::array::from_fn(|_| String::new()),
         prev_values: [0.0; JSE_MAX_PARAMS],
         pending_source: Mutex::new(None),
@@ -204,7 +205,12 @@ pub unsafe extern "C" fn JSEngineCopyProbeValues(e: *mut JSEngine, out: *mut f32
     let store = (*e).probe_store.lock().ok().and_then(|g| g.clone());
     if let Some(bs) = store {
         if let Some(p) = bs.data() {
-            ptr::copy_nonoverlapping(p.as_ptr() as *const f32, out, JSE_MAX_PROBES);
+            // The patch may be writing these right now. Each is a number of its own for the UI, so
+            // relaxed reads of the live store do (as on macOS) and the worker pays nothing.
+            let live = std::slice::from_raw_parts(p.as_ptr() as *const AtomicU32, JSE_MAX_PROBES);
+            for (i, v) in live.iter().enumerate() {
+                *out.add(i) = load_f32(v);
+            }
             return;
         }
     }

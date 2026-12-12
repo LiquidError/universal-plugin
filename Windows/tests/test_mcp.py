@@ -146,6 +146,26 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(len(servers), 1)
         self.assertEqual(servers[0]["port"], self.port)
 
+    def test_a_stale_file_for_the_same_port_does_not_hide_the_live_one(self):
+        stale = Path(self.tmp_dir.name) / "server-00001.json"  # read first
+        stale.write_text(json.dumps({"port": self.port, "token": "from-a-crash"}), encoding="utf-8")
+        try:
+            servers = mcp_server.discover_servers()
+        finally:
+            stale.unlink()
+        self.assertEqual([s["token"] for s in servers], [MockControlHandler.expected_token])
+
+    def test_missing_arguments_are_refused_and_empty_ones_are_not(self):
+        MockControlHandler.last_request = {}
+        for name, args in (("edit_patch", {"old_text": "x"}), ("set_patch", {}), ("set_library", {}), ("set_param", {"name": "Cutoff"})):
+            res = mcp_server.call_tool(name, {"instance_id": "inst/1", **args})
+            self.assertFalse(res["ok"], name)
+            self.assertIn("needs", res["error"])
+        self.assertEqual(MockControlHandler.last_request, {})
+        mcp_server.call_tool("edit_patch", {"instance_id": "inst/1", "old_text": "x", "new_text": ""})
+        self.assertEqual(MockControlHandler.last_request["body"]["new_text"], "")
+        self.assertTrue(mcp_server.call_tool("set_param", {"instance_id": "inst/1", "name": "Cutoff", "value": 0})["ok"])
+
     def test_initialize_and_tools_list(self):
         init = mcp_server.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "universal-plugin")

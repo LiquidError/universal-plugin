@@ -16,10 +16,14 @@ public:
     // other code was loaded while the edit was on its way, and the edit then belongs to code that is gone.
     void set(const std::string& code, const std::string& base, const std::string& current) {
         if (base != current) return;
+        if (base_ != base) forgetReads();
         base_ = base;
         code_ = code == base ? std::nullopt : std::optional<std::string>(code);
     }
-    void clear() { code_.reset(); }
+    void clear() {
+        code_.reset();
+        forgetReads();
+    }
     std::optional<std::string> get(const std::string& current) const { return base_ == current ? code_ : std::nullopt; }
 
     // An agent that replaces the whole file has to have read these edits, or they would be lost.
@@ -31,6 +35,8 @@ public:
     }
 
 private:
+    void forgetReads() { for (auto& r : read_) r.reset(); }  // they were of edits to other code
+
     std::string base_;
     std::optional<std::string> code_;
     std::optional<std::string> read_[2];

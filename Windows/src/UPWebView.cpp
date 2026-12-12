@@ -350,6 +350,7 @@ UPWebView::UPWebView(UPVst3Plugin* plugin)
       curProbes_(JSE_MAX_PROBES, 0.0f),
       lastProbes_(JSE_MAX_PROBES, 0.0f),
       aliveToken_(std::make_shared<std::atomic<bool>>(true)),
+      ui_(std::make_shared<UiQueue>()),
       agentHub_(std::make_shared<AgentHub>()),
       agentChannel_(std::make_shared<UiAgentChannel>()) {
     // Keep initial ViewRect in logical pixels (1100x660); Ableton scales via setContentScaleFactor()
@@ -362,7 +363,9 @@ UPWebView::UPWebView(UPVst3Plugin* plugin)
 
     auto token = aliveToken_;
     auto hub = agentHub_;
-    agentChannel_->invoke = [this, token, hub](const std::string& op, const json& payload, int timeoutMs) -> json {
+    auto ui = ui_;
+    // Called on an agent's thread. `this` is only for the part that runs on the UI thread.
+    agentChannel_->invoke = [this, token, hub, ui](const std::string& op, const json& payload, int timeoutMs) -> json {
         if (!token->load(std::memory_order_acquire)) {
             return {{"ok", false}, {"error", "Plugin editor window is closed"}};
         }
@@ -375,7 +378,10 @@ UPWebView::UPWebView(UPVst3Plugin* plugin)
 
         json req = {{"id", reqId}, {"op", op}, {"payload", payload}};
         std::string reqStr = req.dump();
-        postUI([this, token, hub, reqId, reqStr]() {
+        // Once the agent has been told it timed out, the page must not do it after all.
+        const int64_t deadline = timeoutMs + std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const bool posted = ui->post([this, token, hub, reqId, reqStr, deadline]() {
             if (!token->load(std::memory_order_acquire) || !pageReady_) {
                 std::shared_ptr<AgentPending> p;
                 {
@@ -391,7 +397,11 @@ UPWebView::UPWebView(UPVst3Plugin* plugin)
                 }
                 return;
             }
-            std::string script =
+            {
+                std::lock_guard<std::mutex> lk(hub->mu);
+                if (!hub->pending.count(reqId)) return;
+            }
+            std::string script = "if(Date.now()>=" + std::to_string(deadline) + "){}else "
                 "if(typeof window.__upAgentDispatch==='function'){window.__upAgentDispatch(" +
                 json(reqStr).dump() +
                 ");}else if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage({type:'agentResult',id:" +
@@ -399,6 +409,11 @@ UPWebView::UPWebView(UPVst3Plugin* plugin)
                 ",ok:false,data:{error:'@ui-sdk agent bridge is only available in Studio UI (currently in Classic UI)'}});}";
             evalJS(script);
         });
+        if (!posted) {
+            std::lock_guard<std::mutex> lk(hub->mu);
+            hub->pending.erase(reqId);
+            return {{"ok", false}, {"error", "Plugin editor window is closed"}};
+        }
 
         std::unique_lock<std::mutex> plk(pending->mu);
         bool finished = pending->cv.wait_for(plk, std::chrono::milliseconds(timeoutMs), [&]() { return pending->done; });
@@ -512,6 +527,7 @@ tresult PLUGIN_API UPWebView::attached(void* parent, FIDString type) {
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         0, 0, w, h, parentHwnd_, nullptr, currentModuleInstance(), this);
     if (!hostHwnd_) return kInternalError;
+    ui_->open(hostHwnd_);
 
     // Style Ableton's docked VST3 host frame with sleek dark titlebar & centered dark close button
     if (HWND root = GetAncestor(parentHwnd_, GA_ROOT)) {
@@ -531,6 +547,7 @@ tresult PLUGIN_API UPWebView::attached(void* parent, FIDString type) {
 
 tresult PLUGIN_API UPWebView::removed() {
     aliveToken_->store(false, std::memory_order_release);
+    ui_->close();
     if (agentHub_) {
         std::unordered_map<std::string, std::shared_ptr<AgentPending>> leftover;
         {
@@ -738,8 +755,6 @@ void UPWebView::configureWebView(ICoreWebView2Controller* ctrl) {
         wv3->Release();
     }
 
-    webview_->AddScriptToExecuteOnDocumentCreated(kWindowsBridgeInitScript, nullptr);
-
     auto token = aliveToken_;
 
     // Block navigation away from https://up.local/ (allows sandboxed UI iframe data:/about:blank/blob:)
@@ -797,7 +812,15 @@ void UPWebView::configureWebView(ICoreWebView2Controller* ctrl) {
     std::error_code ec;
     bool hasStudio = fs::exists(plugin_->resourcesDir() / "studio" / "index.html", ec);
     bool useStudio = hasStudio && loadUiModePref() != "classic";
-    webview_->Navigate(useStudio ? L"https://up.local/studio/index.html" : L"https://up.local/index.html");
+    const std::wstring start = useStudio ? L"https://up.local/studio/index.html" : L"https://up.local/index.html";
+    // The page needs the bridge script from its first line, so it loads once the script is in place.
+    auto scriptCb = makeCallback2<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler, HRESULT, LPCWSTR>(
+        [this, token, start](HRESULT, LPCWSTR) -> HRESULT {
+            if (token->load(std::memory_order_acquire) && webview_) webview_->Navigate(start.c_str());
+            return S_OK;
+        });
+    if (FAILED(webview_->AddScriptToExecuteOnDocumentCreated(kWindowsBridgeInitScript, scriptCb))) webview_->Navigate(start.c_str());
+    scriptCb->Release();
 }
 
 // "Universal Plug-In/1-Universal Plug-In" -> "Universal Plug-In" (see up::dedupedHostTitle).
@@ -972,9 +995,11 @@ LRESULT CALLBACK UPWebView::hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             self->paintLoadingSplash(hwnd);
             return 0;
         case WM_TIMER:
-            if (wp == kTimerStatusId) self->onTimerStatus();
-            else if (wp == kTimerLiveId) self->onTimerLive();
-            else if (wp == kTimerLoadAnimId) self->onTimerLoadAnim();
+            try {
+                if (wp == kTimerStatusId) self->onTimerStatus();
+                else if (wp == kTimerLiveId) self->onTimerLive();
+                else if (wp == kTimerLoadAnimId) self->onTimerLoadAnim();
+            } catch (...) {}  // an exception here would end the DAW
             return 0;
         case WM_UP_DISPATCH: self->drainUIQueue(); return 0;
         case WM_COMMAND:
@@ -1165,24 +1190,40 @@ void UPWebView::popIn(bool clearPref) {
     if (pageReady_) callPageFunction("__setPoppedOut", json::array({false}));
 }
 
+bool UPWebView::UiQueue::post(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!hwnd) return false;
+    work.push(std::move(fn));
+    PostMessageW(hwnd, WM_UP_DISPATCH, 0, 0);
+    return true;
+}
+
+void UPWebView::UiQueue::open(HWND h) {
+    std::lock_guard<std::mutex> lk(mu);
+    hwnd = h;
+}
+
+void UPWebView::UiQueue::close() {
+    std::queue<std::function<void()>> dropped;  // destroyed without the lock
+    std::lock_guard<std::mutex> lk(mu);
+    hwnd = nullptr;
+    std::swap(dropped, work);
+}
+
+std::queue<std::function<void()>> UPWebView::UiQueue::take() {
+    std::queue<std::function<void()>> local;
+    std::lock_guard<std::mutex> lk(mu);
+    std::swap(local, work);
+    return local;
+}
+
 void UPWebView::postUI(std::function<void()> fn) {
-    if (!aliveToken_->load(std::memory_order_acquire) || !hostHwnd_) return;
-    {
-        std::lock_guard<std::mutex> lk(queueMu_);
-        uiQueue_.push(std::move(fn));
-    }
-    PostMessageW(hostHwnd_, WM_UP_DISPATCH, 0, 0);
+    ui_->post(std::move(fn));
 }
 
 void UPWebView::drainUIQueue() {
-    std::queue<std::function<void()>> local;
-    {
-        std::lock_guard<std::mutex> lk(queueMu_);
-        std::swap(local, uiQueue_);
-    }
-    while (!local.empty()) {
-        local.front()();
-        local.pop();
+    for (auto local = ui_->take(); !local.empty(); local.pop()) {
+        try { local.front()(); } catch (...) {}  // an exception here would end the DAW
     }
 }
 
@@ -1208,7 +1249,7 @@ void UPWebView::evalJS(const std::string& script, std::function<void(const std::
 }
 
 void UPWebView::callPageFunction(const std::string& fn, const json& argsArray) {
-    evalJS("if(typeof " + fn + "==='function'){" + fn + ".apply(null," + argsArray.dump() + ");}");
+    evalJS("if(typeof " + fn + "==='function'){" + fn + ".apply(null," + argsArray.dump(-1, ' ', false, json::error_handler_t::replace) + ");}");
 }
 
 void UPWebView::callPageString(const std::string& fn, const std::string& str) {
@@ -1226,7 +1267,9 @@ void UPWebView::callPageStringFlag(const std::string& fn, const std::string& str
 void UPWebView::onCodeChanged(const std::string& code, bool fromFile, bool undoableReplace) {
     postUI([this, code, fromFile, undoableReplace]() {
         if (!pageReady_) return;
-        if (undoableReplace) callPageString("__replaceCode", code);
+        // A save that failed is kept as edits: the page shows them as not saved.
+        if (const json edits = unsavedForPage(false); !edits.is_null()) callPageFunction("__setCode", json::array({code, false, edits}));
+        else if (undoableReplace) callPageString("__replaceCode", code);
         else callPageStringFlag("__setCode", code, fromFile);
         pushShippedCode(code);
     });
@@ -1241,6 +1284,12 @@ json UPWebView::unsavedForPage(bool library) const {
     return edits ? json(*edits) : json(nullptr);
 }
 
+// After a save that couldn't write the file: the page took the code for saved, and has to know it isn't.
+void UPWebView::pushUnsavedPatch() {
+    const json edits = unsavedForPage(false);
+    if (!edits.is_null()) callPageFunction("__setCode", json::array({plugin_->currentSourceCode(), false, edits}));
+}
+
 void UPWebView::onLibraryCodeChanged(const std::string& code, bool fromFile) {
     postUI([this, code, fromFile]() {
         if (!pageReady_) return;
@@ -1253,6 +1302,23 @@ void UPWebView::onLibraryFilesChanged() { postUI([this]() { pushLibraryFiles(); 
 void UPWebView::onMediaFilesChanged() { postUI([this]() { pushMediaFiles(); }); }
 void UPWebView::onMediaFileModified(const std::string& name) {
     postUI([this, name]() { if (pageReady_) callPageString("__mediaChanged", name); });
+}
+void UPWebView::onMediaDecoded(const std::string& name, const std::string& err) {
+    postUI([this, name, err]() {
+        if (!pageReady_ || !mediaWanted_.count(name)) return;
+        if (err.empty()) return pushMediaData(name);
+        mediaWanted_.erase(name);
+        callPageString("__setMedia", json({{"name", name}, {"error", err}, {"channels", json::array()}, {"frames", 0}, {"sampleRate", 0}}).dump());
+    });
+}
+void UPWebView::pushMediaData(const std::string& name) {
+    const json info = plugin_->mediaDataForUI(name);
+    if (info.is_null()) {
+        mediaWanted_.insert(name);
+        return;
+    }
+    mediaWanted_.erase(name);
+    callPageString("__setMedia", info.dump());
 }
 void UPWebView::onParamDeclsChanged() { postUI([this]() { pushParamDecls(); }); }
 
@@ -1327,6 +1393,7 @@ void UPWebView::handleBridgeMessage(const json& msg) {
         opts.resetState = msg.value("reset", false);
         opts.resetParams = msg.value("reload", false);
         std::string err = plugin_->savePatchCode(msg.value("code", ""), opts);
+        pushUnsavedPatch();
         if (!err.empty()) {
             callPageFunction("__setStatus", json::array({err, true, plugin_->lastLibraryError()}));
         }
@@ -1340,6 +1407,7 @@ void UPWebView::handleBridgeMessage(const json& msg) {
         if (!plugin_->setPatchAside(msg.value("current", ""), err)) {
             callPageFunction("__replaceRefused", json::array());
         } else if (load.is_object()) {
+            callPageFunction("__replaceAccepted", json::array());
             const std::string name = load.value("name", "");
             bool loaded = load.value("type", "") == "linkPatch"
                               ? plugin_->linkPatchFile(name, true)
@@ -1349,6 +1417,7 @@ void UPWebView::handleBridgeMessage(const json& msg) {
                 err = "Could not open " + name + ". Your patch is still loaded.";
             }
         } else {
+            callPageFunction("__replaceAccepted", json::array());
             SavePatchOptions opts;
             opts.resetState = opts.resetParams = true;
             err = plugin_->savePatchCode(msg.value("code", ""), opts);
@@ -1464,17 +1533,20 @@ bool UPWebView::handleFileMessage(const std::string& type, const json& msg) {
             if (name.size() < 3 || name.rfind(".js") != name.size() - 3) name += ".js";
             if (files->createPatch(name, code)) {
                 files->setLinkedPatch(name);
-                plugin_->savePatchCode(code, {});
             } else {
                 onHostLog("[files] could not save patches/" + name + " (exists or invalid name)");
-                plugin_->savePatchCode(code, {});  // the page shows it as saved, so run it without a file
             }
+            // Also without the new file: the page shows the code as saved, so it runs.
+            const std::string err = plugin_->savePatchCode(code, {});
+            pushUnsavedPatch();
+            if (!err.empty()) callPageFunction("__setStatus", json::array({err, true, plugin_->lastLibraryError()}));
             pushPatchFiles();
         }
         return true;
     }
     if (type == "deletePatch") {
-        files->deletePatch(msg.value("name", ""));
+        const std::string name = msg.value("name", "");
+        if (!files->deletePatch(name)) onHostLog("[files] could not delete patches/" + name + ": it may be open in another program");
         pushPatchFiles();
         return true;
     }
@@ -1513,13 +1585,15 @@ bool UPWebView::handleLibraryMessage(const std::string& type, const json& msg) {
         return true;
     }
     if (type == "renameLibrary") {
-        files->renameLibrary(msg.value("id", ""), msg.value("name", ""));
+        if (!files->renameLibrary(msg.value("id", ""), msg.value("name", ""))) onHostLog("[files] could not rename the library");
         pushLibraryFiles();
         return true;
     }
     if (type == "deleteLibrary") {
         const std::string before = files->libraryRef().id;
-        files->deleteLibrary(msg.value("id", ""));
+        if (!files->deleteLibrary(msg.value("id", ""))) {
+            onHostLog("[files] could not delete the library: one of its files may be open in another program");
+        }
         if (files->libraryRef().id != before) {
             plugin_->applyLibraryToEngine();
             onLibraryCodeChanged(plugin_->currentLibraryCode(), false);
@@ -1714,34 +1788,39 @@ bool UPWebView::handleMediaMessage(const std::string& type, const json& msg) {
             onHostLog("[media] invalid sample filename: " + safeName);
             return;
         }
+        // Read it before it's copied: a file that can't be played must not replace one that can.
+        MediaBuffer mb;
+        std::string decErr;
+        json meta = {{"name", safeName}, {"durationSec", 0.0}, {"sampleRate", 0}, {"channels", 0}, {"peaks", json::array()}, {"error", ""}};
+        if (!decodeAudioFile(src, mb, decErr)) {
+            meta["error"] = decErr;
+            onHostLog("[media] decode error for " + safeName + ": " + decErr);
+            callPageFunction("__mediaImported", json::array({safeName, targetNodeId, meta.dump()}));
+            return;
+        }
         std::error_code ec;
         fs::create_directories(files->mediaPath(), ec);
         fs::path dst = files->mediaPath() / pathFromUtf8(safeName);
         bool sameFile = fs::equivalent(src, dst, ec) && !ec;
         ec.clear();
-        bool copied = sameFile || fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
-        if (!copied) {
+        const fs::path tmp = stagingPathFor(dst);
+        if (!sameFile && !(fs::copy_file(src, tmp, ec) && moveIntoPlace(tmp, dst, true))) {
+            fs::remove(tmp, ec);
+            meta["error"] = "could not be copied to the media folder: the disk may be full, or another program has the file open";
             onHostLog("[media] failed to copy " + safeName);
+            callPageFunction("__mediaImported", json::array({safeName, targetNodeId, meta.dump()}));
             return;
         }
 
-        // Pre-decode immediately so V8 gets the audio with zero lag AND UI gets waveform/duration/error!
-        MediaBuffer mb;
-        std::string decErr;
-        json meta = {{"name", safeName}, {"durationSec", 0.0}, {"sampleRate", 0}, {"channels", 0}, {"peaks", json::array()}, {"error", ""}};
-        if (decodeAudioFile(dst, mb, decErr)) {
-            plugin_->cacheAndDeliverMedia(safeName, mb);
-            if (autoPreview) plugin_->triggerPreviewAudio(mb);
-            double dur = mb.sampleRate > 0 ? (static_cast<double>(mb.frames) / mb.sampleRate) : 0.0;
-            meta["durationSec"] = std::round(dur * 100.0) / 100.0;
-            meta["sampleRate"] = static_cast<int>(std::lround(mb.sampleRate));
-            meta["channels"] = static_cast<int>(mb.channels.size());
-            meta["peaks"] = computeWaveformPeaks(mb, 40);
-            onHostLog("[media] imported " + safeName + " (" + std::to_string(mb.frames) + " frames @ " + std::to_string((int)mb.sampleRate) + " Hz)");
-        } else {
-            meta["error"] = decErr;
-            onHostLog("[media] decode error for " + safeName + ": " + decErr);
-        }
+        // Deliver it at once, so the patch has the audio with zero lag and the page its waveform.
+        plugin_->cacheAndDeliverMedia(safeName, mb);
+        if (autoPreview) plugin_->triggerPreviewAudio(mb);
+        double dur = mb.sampleRate > 0 ? (static_cast<double>(mb.frames) / mb.sampleRate) : 0.0;
+        meta["durationSec"] = std::round(dur * 100.0) / 100.0;
+        meta["sampleRate"] = static_cast<int>(std::lround(mb.sampleRate));
+        meta["channels"] = static_cast<int>(mb.channels.size());
+        meta["peaks"] = computeWaveformPeaks(mb, 40);
+        onHostLog("[media] imported " + safeName + " (" + std::to_string(mb.frames) + " frames @ " + std::to_string((int)mb.sampleRate) + " Hz)");
 
         pushMediaFiles();
         if (plugin_->engine()) {
@@ -1753,10 +1832,7 @@ bool UPWebView::handleMediaMessage(const std::string& type, const json& msg) {
 
     if (type == "mediaGet") {
         std::string name = msg.value("name", "");
-        if (!name.empty()) {
-            json info = plugin_->mediaDataForUI(name);
-            callPageString("__setMedia", info.dump());
-        }
+        if (!name.empty()) pushMediaData(name);
         return true;
     }
     if (type == "mediaWrite") {
@@ -1958,16 +2034,19 @@ bool UPWebView::handleChatMessage(const std::string& type, const json& msg) {
         std::string ver = msg.value("name", "");
         std::string src;
         if (files->readVersion(file, ver, src)) {
+            std::string err;
             if (file == "library") {
                 files->snapshotLibrary();
-                plugin_->saveLibraryCode(src, false);
+                err = plugin_->saveLibraryCode(src, false);
                 onLibraryCodeChanged(plugin_->currentLibraryCode(), false);
             } else {
                 if (!files->linkedPatch().empty()) files->snapshotPatch(files->linkedPatch());
-                plugin_->savePatchCode(src, {});
-                onCodeChanged(src, false, true);
+                err = plugin_->savePatchCode(src, {});
+                onCodeChanged(plugin_->currentSourceCode(), false, true);
             }
-            onHostLog("[files] loaded version " + ver + " of " + file);
+            if (err.empty()) onHostLog("[files] loaded version " + ver + " of " + file);
+            else if (file == "library") callPageFunction("__setStatus", json::array({plugin_->lastStatus(), plugin_->lastIsError(), err}));
+            else callPageFunction("__setStatus", json::array({err, true, plugin_->lastLibraryError()}));
         }
         return true;
     }

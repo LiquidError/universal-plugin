@@ -299,29 +299,45 @@ export function savePatch(code: string, opts?: { reset?: boolean; reload?: boole
   });
 }
 
+/** The card plays another sample now, so why an import failed no longer matters. */
+export function forgetImportError(nodeId: string) {
+  const last = state.lastImportedMedia;
+  if (last?.nodeId === nodeId && last.meta?.error) setState({ lastImportedMedia: { ...last, meta: undefined } });
+}
+
 /** The patch the page holds, with what tells whether it is the user's own. */
 export const loadedPatch = (): Pick<
   StudioState,
   "code" | "codeDirty" | "starterCode" | "shippedCode" | "patchFiles" | "libraryFiles"
 > => state;
 
-/** The user's patch as the page held it, in case native can't keep a copy and refuses. */
-let beforeReplace: Pick<StudioState, "code" | "savedCode" | "codeDirty"> | null = null;
+/**
+ * Who waits to hear whether a replacement was made, in the order they were sent. With the user's patch
+ * as the page held it, if the page already shows the other one.
+ */
+const replaceAnswers: {
+  before?: Pick<StudioState, "code" | "savedCode" | "codeDirty">;
+  answer?: (replaced: boolean) => void;
+}[] = [];
 
-/** Puts a canvas or a preset in the place of the user's own patch. Native keeps that patch in a file first. */
-export function replacePatch(code: string) {
+/**
+ * Puts a canvas or a preset in the place of the user's own patch. Native keeps that patch in a file
+ * first. Resolves to false when it can't, and then the patch stays.
+ */
+export function replacePatch(code: string): Promise<boolean> {
   const current = state.code;
-  beforeReplace = { code: current, savedCode: state.savedCode, codeDirty: state.codeDirty };
+  const before = { code: current, savedCode: state.savedCode, codeDirty: state.codeDirty };
   setState({ code, savedCode: code, codeDirty: false });
   postNative({ type: "replacePatch", code, current });
+  return new Promise((answer) => replaceAnswers.push({ before, answer }));
 }
 
 /** The same for an example or a saved patch, which native reads itself. */
 export function keepPatchThenLoad(
   load: { type: "loadExample"; name: string; library: string } | { type: "linkPatch"; name: string }
 ) {
-  beforeReplace = null; // the page keeps the patch until native sends the other one
   postNative({ type: "replacePatch", load, current: state.code });
+  replaceAnswers.push({}); // the page keeps the patch until native sends the other one
 }
 
 export function saveLibrary(code: string, reload = false) {
@@ -550,9 +566,11 @@ export function initNativeBridge(): void {
   w.__setCode = (code: string, _fromFile?: boolean, edits?: string | null) => setCode(code, edits);
   w.__setShippedCode = (code: string) => setState({ shippedCode: String(code || "") });
   w.__replaceRefused = () => {
-    if (beforeReplace) setState(beforeReplace);
-    beforeReplace = null;
+    const refused = replaceAnswers.shift();
+    if (refused?.before) setState(refused.before);
+    refused?.answer?.(false);
   };
+  w.__replaceAccepted = () => replaceAnswers.shift()?.answer?.(true);
   w.__replaceCode = (code: string) => setCode(code);
   w.__setLibraryCode = (code: string, _fromFile?: boolean, edits?: string | null) => {
     setState({ libraryCode: String(code || ""), libraryEdits: edits ?? null });
@@ -704,6 +722,12 @@ export function initNativeBridge(): void {
   };
   w.__mediaImported = (name: string, nodeId?: string, metaJson?: string) => {
     if (!name) return;
+    const imported = (meta?: SampleMetaInfo) => ({
+      name,
+      nodeId: typeof nodeId === "string" ? nodeId : "",
+      seq: (state.lastImportedMedia?.seq ?? 0) + 1,
+      meta,
+    });
     const nextMedia = state.mediaFiles.includes(name)
       ? state.mediaFiles
       : [...state.mediaFiles, name].sort();
@@ -725,16 +749,20 @@ export function initNativeBridge(): void {
         // ignore
       }
     }
+    if (meta?.error) {
+      // Not imported, and a file by that name that was there before still is. The card that asked says
+      // why, and the sidebar when no card did.
+      setState({
+        lastImportedMedia: imported(meta),
+        ...(nodeId ? {} : { samplePreview: { ...meta, key: name, playing: false } }),
+      });
+      return;
+    }
     const nextMetaMap = meta ? { ...state.mediaMeta, [name]: meta } : state.mediaMeta;
     setState({
       mediaFiles: nextMedia,
       mediaMeta: nextMetaMap,
-      lastImportedMedia: {
-        name,
-        nodeId: typeof nodeId === "string" ? nodeId : "",
-        seq: (state.lastImportedMedia?.seq ?? 0) + 1,
-        meta,
-      },
+      lastImportedMedia: imported(meta),
     });
   };
   w.__setSampleRoots = (jsonStr: string) => {
@@ -1041,6 +1069,7 @@ export function initNativeBridge(): void {
         }
       } else if (ev.ev === "turnEnd" || ev.ev === "done") {
         const stopped = Boolean(ev.stopped);
+        const cutOff = !stopped && ev.stopReason === "max_tokens";
         chat.busy = false;
         chat.phase = "";
         chat.thinking = "";
@@ -1050,7 +1079,7 @@ export function initNativeBridge(): void {
             s.status === "running" ? { ...s, status: stopped ? ("error" as const) : ("done" as const) } : s
           );
           const fallbackText =
-            !m.text.trim() && !stopped && fixedSteps && fixedSteps.length > 0
+            !m.text.trim() && !stopped && !cutOff && fixedSteps && fixedSteps.length > 0
               ? "Done — updated your Sound Canvas."
               : m.text;
           return {
@@ -1063,6 +1092,13 @@ export function initNativeBridge(): void {
         });
         if (stopped && (msgs.length === 0 || msgs[msgs.length - 1].role === "user")) {
           msgs.push({ id: `s-${Date.now()}`, role: "system", text: "Stopped." });
+        }
+        if (cutOff) {
+          msgs.push({
+            id: `s-${Date.now()}`,
+            role: "system",
+            text: "The answer was too long and was cut off, so the assistant won't remember it. Ask for it in smaller steps.",
+          });
         }
         chat.messages = msgs;
       } else if (ev.ev === "error") {

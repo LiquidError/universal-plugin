@@ -16,10 +16,23 @@ unsafe fn engine_from_args<'a>(args: &v8::FunctionCallbackArguments) -> Option<&
     }
 }
 
-fn throw_error(scope: &mut v8::HandleScope, msg: &str) {
+pub fn throw_error(scope: &mut v8::HandleScope, msg: &str) {
     let s = v8::String::new(scope, msg).unwrap();
     let err = v8::Exception::error(scope, s);
     scope.throw_exception(err);
+}
+
+// An argument as text or a number, which may run the patch's toString() / valueOf(). None once the
+// watchdog has stopped the script: it fires once per call, so anything more the patch runs from
+// here would have no limit. The callback returns and V8 unwinds the rest.
+fn arg_string(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>) -> Option<String> {
+    let s = v.to_rust_string_lossy(scope);
+    (!scope.is_execution_terminating()).then_some(s)
+}
+
+fn arg_number(scope: &mut v8::HandleScope, v: v8::Local<v8::Value>, or: f64) -> Option<f64> {
+    let n = v.number_value(scope).unwrap_or(or);
+    (!scope.is_execution_terminating()).then_some(n)
 }
 
 pub fn cb_log(
@@ -36,7 +49,7 @@ pub fn cb_log(
         if i > 0 {
             line.push(' ');
         }
-        let part = args.get(i).to_rust_string_lossy(scope);
+        let Some(part) = arg_string(scope, args.get(i)) else { return };
         let remaining = 511usize.saturating_sub(line.len());
         if remaining == 0 {
             break;
@@ -74,7 +87,7 @@ pub fn cb_declare_param(
         throw_error(scope, "param(): internal error (bad declaration)");
         return;
     }
-    let idx_f = args.get(0).number_value(scope).unwrap_or(-1.0);
+    let Some(idx_f) = arg_number(scope, args.get(0), -1.0) else { return };
     if !(idx_f >= 0.0 && idx_f < JSE_MAX_PARAMS as f64) {
         throw_error(
             scope,
@@ -85,15 +98,23 @@ pub fn cb_declare_param(
     let idx = idx_f as usize;
     let mut d = JSEParamDecl::default();
     d.used = true;
-    let name = args.get(1).to_rust_string_lossy(scope);
+    let Some(name) = arg_string(scope, args.get(1)) else { return };
     if name.is_empty() {
         write_cstr_buf(&mut d.name, &format!("Param {}", idx + 1));
     } else {
         write_cstr_buf(&mut d.name, &name);
     }
-    d.min = args.get(2).number_value(scope).unwrap_or(0.0) as f32;
-    d.max = args.get(3).number_value(scope).unwrap_or(1.0) as f32;
-    d.def = args.get(4).number_value(scope).unwrap_or(d.min as f64) as f32;
+    let Some(min) = arg_number(scope, args.get(2), 0.0) else { return };
+    let Some(max) = arg_number(scope, args.get(3), 1.0) else { return };
+    let Some(def) = arg_number(scope, args.get(4), min) else { return };
+    // Text that isn't a number gets past the runtime's own check ("a" < "b").
+    if min.is_nan() || max.is_nan() || def.is_nan() {
+        throw_error(scope, &format!("param('{}'): min, max and default must be numbers", name));
+        return;
+    }
+    d.min = min as f32;
+    d.max = max as f32;
+    d.def = def as f32;
     if args.length() > 5 && args.get(5).is_string() {
         write_cstr_buf(&mut d.unit, &args.get(5).to_rust_string_lossy(scope));
     }
@@ -119,9 +140,7 @@ pub fn cb_declare_param(
         d.step = 0.0;
     }
     e.staging_decls[idx] = d;
-    if e.apply_param_rule(idx, &d) {
-        e.staging_values_changed = true;
-    }
+    e.apply_param_rule(idx, &d);
 }
 
 pub fn cb_media_request(
@@ -136,7 +155,7 @@ pub fn cb_media_request(
     if args.length() < 1 {
         return;
     }
-    let name = args.get(0).to_rust_string_lossy(scope);
+    let Some(name) = arg_string(scope, args.get(0)) else { return };
     if let Ok(mut st) = e.status.lock() {
         if !st.media_requests.iter().any(|s| s == &name)
             && st.media_requests.len() < JSE_MEDIA_MAX_REQUESTS
@@ -164,8 +183,8 @@ pub fn cb_media_write(
         return;
     }
 
-    let name = args.get(0).to_rust_string_lossy(scope);
-    let sample_rate = args.get(2).number_value(scope).unwrap_or(48000.0);
+    let Some(name) = arg_string(scope, args.get(0)) else { return };
+    let Some(sample_rate) = arg_number(scope, args.get(2), 48000.0) else { return };
     let arr = match v8::Local::<v8::Object>::try_from(args.get(1)) {
         Ok(o) => o,
         Err(_) => {
@@ -178,6 +197,9 @@ pub fn cb_media_write(
         .get(scope, k_len.into())
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0) as u32;
+    if scope.is_execution_terminating() {
+        return;
+    }
     if n < 1 || n > JSE_MEDIA_MAX_CHANNELS as u32 {
         throw_error(scope, "media.write(): 1 to 8 channels");
         return;
@@ -188,6 +210,9 @@ pub fn cb_media_write(
     let mut min_frames: u32 = u32::MAX;
     for c in 0..n {
         let v = arr.get_index(scope, c);
+        if scope.is_execution_terminating() {
+            return;
+        }
         let ta = match v.and_then(|val| v8::Local::<v8::Float32Array>::try_from(val).ok()) {
             Some(t) => t,
             None => {
@@ -222,7 +247,8 @@ pub fn cb_media_write(
     let copy_bytes = (min_frames as usize) * 4;
     for (c, ta) in arrays.into_iter().enumerate() {
         unsafe {
-            let buf = libc::malloc(copy_bytes) as *mut f32;
+            // Zeroed: a slice needs initialized bytes, and the view may hold fewer than that by now.
+            let buf = libc::calloc(copy_bytes, 1) as *mut f32;
             if buf.is_null() {
                 JSEngineFreeMediaWrite(w);
                 throw_error(scope, "media.write(): out of memory");
@@ -230,10 +256,7 @@ pub fn cb_media_write(
             }
             let slice = std::slice::from_raw_parts_mut(buf as *mut u8, copy_bytes);
             // Copy exactly min_frames floats from the start of the Float32Array
-            let copied = ta.copy_contents(slice);
-            if copied < copy_bytes {
-                std::ptr::write_bytes((buf as *mut u8).add(copied), 0, copy_bytes - copied);
-            }
+            ta.copy_contents(slice);
             (*w).data[c] = buf;
         }
     }

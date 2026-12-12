@@ -12,13 +12,8 @@ function Invoke-Checked {
     }
 }
 
-$vst3Cmake = Join-Path $PSScriptRoot "third_party\vst3sdk\CMakeLists.txt"
-$wv2Lib    = Join-Path $PSScriptRoot "third_party\webview2\build\native\x64\WebView2LoaderStatic.lib"
-$jsonHdr   = Join-Path $PSScriptRoot "third_party\include\json.hpp"
-if (-not ((Test-Path $vst3Cmake) -and (Test-Path $wv2Lib) -and (Test-Path $jsonHdr))) {
-    Write-Host "==> 0/4 Fetching Windows third-party dependencies (VST3 SDK, WebView2, headers)"
-    Invoke-Checked "fetch-deps" { & (Join-Path $PSScriptRoot "fetch-deps.ps1") }
-}
+Write-Host "==> 0/4 Checking Windows third-party dependencies (VST3 SDK, WebView2, headers)"
+& (Join-Path $PSScriptRoot "fetch-deps.ps1")
 
 Write-Host "==> 1/4 Building V8 JS engine staticlib (Rust)"
 Invoke-Checked "cargo build" { & cargo build --release --manifest-path Windows/jsengine-v8/Cargo.toml }

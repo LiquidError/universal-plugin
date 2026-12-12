@@ -1,6 +1,8 @@
 // Core JSEngine struct and V8 context / compile / render lifecycle.
 
+use std::any::Any;
 use std::os::raw::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,6 +22,7 @@ extern "system" {
 #[cfg(windows)]
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
+#[derive(Clone, Copy)]
 enum WorkerCmd {
     Process { engine: usize, frames: u32 },
     Teardown { engine: usize },
@@ -71,35 +74,39 @@ impl V8Worker {
                         }
                         slot.cmd.take().unwrap()
                     };
-                    match cmd {
-                        WorkerCmd::Process { engine, frames } => {
-                            let res = unsafe {
-                                (&mut *(engine as *mut JSEngine)).process_block_on_worker(frames)
-                            };
-                            let mut slot = mu.lock().unwrap();
-                            slot.result = res;
-                            slot.done = true;
-                            done_cv.notify_one();
-                        }
-                        WorkerCmd::Teardown { engine } => {
-                            unsafe {
-                                (&mut *(engine as *mut JSEngine)).teardown_context_on_worker();
+                    let (engine, last) = match cmd {
+                        WorkerCmd::Process { engine, .. } | WorkerCmd::Teardown { engine } => (engine, false),
+                        WorkerCmd::Shutdown { engine } => (engine, true),
+                    };
+                    let engine = engine as *mut JSEngine;
+                    // Whatever happens in here, answer: the host's audio thread is waiting for it.
+                    let res = catch_unwind(AssertUnwindSafe(|| match cmd {
+                        WorkerCmd::Process { frames, .. } => unsafe {
+                            let e = &mut *engine;
+                            let ok = e.process_block_on_worker(frames);
+                            if e.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+                                e.mute_until_next_save();
+                                return false;
                             }
-                            let mut slot = mu.lock().unwrap();
-                            slot.result = true;
-                            slot.done = true;
-                            done_cv.notify_one();
+                            ok
+                        },
+                        _ => {
+                            unsafe { (&mut *engine).teardown_context_on_worker() };
+                            true
                         }
-                        WorkerCmd::Shutdown { engine } => {
-                            unsafe {
-                                (&mut *(engine as *mut JSEngine)).teardown_context_on_worker();
-                            }
-                            let mut slot = mu.lock().unwrap();
-                            slot.result = true;
-                            slot.done = true;
-                            done_cv.notify_one();
-                            break;
-                        }
+                    }))
+                    .unwrap_or_else(|why| {
+                        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                            (&mut *engine).mute_after_panic(why)
+                        }));
+                        false
+                    });
+                    let mut slot = mu.lock().unwrap();
+                    slot.result = res;
+                    slot.done = true;
+                    done_cv.notify_one();
+                    if last {
+                        break;
                     }
                 }
             })
@@ -162,6 +169,14 @@ pub struct MediaDelivery {
     pub data: Vec<Vec<f32>>,
 }
 
+struct Samples(Vec<f32>);
+
+impl AsMut<[u8]> for Samples {
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr() as *mut u8, self.0.len() * 4) }
+    }
+}
+
 pub struct StatusState {
     pub dirty: bool,
     pub is_error: bool,
@@ -220,6 +235,7 @@ pub struct JSEngine {
     pub ctx_usable: bool,
     pub process_valid: bool,
     pub needs_rebuild: bool,
+    pub muted: bool, // no context, on purpose, until needs_rebuild
     pub allocated: bool,
     pub ctx_compiles: u32,
 
@@ -243,7 +259,7 @@ pub struct JSEngine {
 
     pub staging_decls: [JSEParamDecl; JSE_MAX_PARAMS],
     pub decls_open: bool,
-    pub staging_values_changed: bool,
+    pub staging_values: [f32; JSE_MAX_PARAMS], // what they set; live once the compile succeeds
     pub prev_names: [String; JSE_MAX_PARAMS],
     pub prev_values: [f32; JSE_MAX_PARAMS],
 
@@ -290,10 +306,18 @@ fn set_global_fn(
     global: v8::Local<v8::Object>,
     name: &str,
     engine_ptr: *mut c_void,
-    cb: impl v8::MapFnTo<v8::FunctionCallback>,
+    cb: impl Copy + Fn(&mut v8::HandleScope, v8::FunctionCallbackArguments, v8::ReturnValue),
 ) {
     let ext = v8::External::new(scope, engine_ptr);
-    let f = v8::Function::builder(cb)
+    // A panic can't unwind through V8 (it would abort the host): the patch gets an error instead.
+    let guarded = move |scope: &mut v8::HandleScope,
+                        args: v8::FunctionCallbackArguments,
+                        rv: v8::ReturnValue| {
+        if catch_unwind(AssertUnwindSafe(|| cb(scope, args, rv))).is_err() {
+            throw_error(scope, "internal error in the audio engine");
+        }
+    };
+    let f = v8::Function::builder(guarded)
         .data(ext.into())
         .build(scope)
         .unwrap();
@@ -301,14 +325,16 @@ fn set_global_fn(
     global.set(scope, k.into(), f.into());
 }
 
+/// Some(None) = no such function; None = reading it threw or was stopped (it may be an accessor, so
+/// call this under the watchdog).
 fn get_fn_prop<'s>(
     scope: &mut v8::HandleScope<'s>,
     obj: v8::Local<v8::Object>,
     name: &str,
-) -> Option<v8::Local<'s, v8::Function>> {
+) -> Option<Option<v8::Local<'s, v8::Function>>> {
     let k = v8::String::new(scope, name)?;
     let v = obj.get(scope, k.into())?;
-    v8::Local::<v8::Function>::try_from(v).ok()
+    Some(v8::Local::<v8::Function>::try_from(v).ok())
 }
 
 impl JSEngine {
@@ -347,8 +373,9 @@ impl JSEngine {
         }
     }
 
-    pub fn apply_param_rule(&mut self, i: usize, d: &JSEParamDecl) -> bool {
-        let cur = load_f32(&self.param_values[i]);
+    /// The value goes to the script right away (init() reads it) and to the live slot only when the
+    /// compile succeeds: until then the live values are the running patch's.
+    pub fn apply_param_rule(&mut self, i: usize, d: &JSEParamDecl) {
         let d_name = cstr_buf_to_str(&d.name);
         let mut want = d.def;
         for j in 0..JSE_MAX_PARAMS {
@@ -358,6 +385,7 @@ impl JSEngine {
                 break;
             }
         }
+        self.staging_values[i] = want;
         if let Some(ref bs) = self.v8rt.params_store {
             if let Some(data_ptr) = bs.data() {
                 unsafe {
@@ -365,39 +393,62 @@ impl JSEngine {
                 }
             }
         }
-        if want == cur {
-            return false;
-        }
-        store_f32(&self.param_values[i], want);
-        true
     }
 
     pub fn commit_param_decls(&mut self) {
+        let mut values_changed = false;
         for i in 0..JSE_MAX_PARAMS {
             let d = &self.staging_decls[i];
-            self.prev_names[i] = if d.used {
-                cstr_buf_to_str(&d.name).to_string()
-            } else {
-                String::new()
-            };
-            if !d.used && load_f32(&self.param_values[i]) != 0.0 {
+            let name = if d.used { cstr_buf_to_str(&d.name) } else { "" };
+            let same_param = self.prev_names[i] == name;
+            if !same_param {
+                self.prev_names[i] = name.to_string();
+            }
+            if d.used {
+                // A value set from outside while this compiled is newer, but it was meant for the
+                // param that had the slot then: it stays if that is still the one.
+                let (before, want) = (self.prev_values[i], self.staging_values[i]);
+                let set = |bits: u32| {
+                    let v = f32::from_bits(bits);
+                    let newer = bits != before.to_bits() && same_param;
+                    Some(if newer { v.max(d.min).min(d.max) } else { want }.to_bits())
+                };
+                let was = self.param_values[i].fetch_update(Ordering::Relaxed, Ordering::Relaxed, set);
+                values_changed |= was != Ok(before.to_bits()) || want != before;
+            } else if load_f32(&self.param_values[i]) != 0.0 {
                 store_f32(&self.param_values[i], 0.0);
-                if let Some(ref bs) = self.v8rt.params_store {
-                    if let Some(data_ptr) = bs.data() {
-                        unsafe {
-                            *(data_ptr.as_ptr() as *mut f32).add(i) = 0.0;
-                        }
-                    }
-                }
-                self.staging_values_changed = true;
+                values_changed = true;
             }
         }
+        self.sync_params_to_v8();
         if let Ok(mut st) = self.status.lock() {
             st.published_decls = self.staging_decls;
             st.decls_dirty = true;
-            st.decls_values_changed = st.decls_values_changed || self.staging_values_changed;
+            st.decls_values_changed = st.decls_values_changed || values_changed;
         }
-        self.staging_values_changed = false;
+    }
+
+    /// On the worker, when the context can't be used any more (the caller has set the status): drops
+    /// it, whatever state it is in. The next save (or restart) builds a fresh one.
+    fn mute_until_next_save(&mut self) {
+        self.muted = true;
+        self.needs_rebuild = false;
+        self.decls_open = false;
+        self.teardown_context_on_worker();
+    }
+
+    fn mute_after_panic(&mut self, why: Box<dyn Any + Send>) {
+        let text = why
+            .downcast_ref::<String>()
+            .map(|s| s.as_str())
+            .or_else(|| why.downcast_ref::<&str>().copied())
+            .unwrap_or("internal error");
+        self.status.clear_poison();
+        self.status_set(
+            true,
+            format!("audio engine error: {} \u{2014} muted until the next save", text),
+        );
+        self.mute_until_next_save();
     }
 
     pub fn teardown_context(&mut self) {
@@ -411,26 +462,12 @@ impl JSEngine {
             *ps = None;
         }
 
-        if let Some(isolate) = self.v8rt.isolate.take() {
-            // Already entered on this pinned worker thread; drop all Globals before isolate.
-            self.v8rt.fn_init = None;
-            self.v8rt.fn_process = None;
-            self.v8rt.fn_reset = None;
-            self.v8rt.fn_host_reset = None;
-            self.v8rt.fn_deliver_media = None;
-            self.v8rt.fn_set_media_files = None;
-            self.v8rt.rt = None;
-            self.v8rt.js_inputs = None;
-            self.v8rt.js_outputs = None;
-            self.v8rt.js_midi = None;
-            self.v8rt.context = None;
-            self.v8rt.in_stores.clear();
-            self.v8rt.out_stores.clear();
-            self.v8rt.midi_store = None;
-            self.v8rt.params_store = None;
-            self.v8rt.transport_store = None;
-            drop(isolate);
-        }
+        // Already entered on this pinned worker thread; drop all Globals before isolate. (After a
+        // panic the isolate may be gone already: its Globals are then no-ops to drop.)
+        let isolate = self.v8rt.isolate.take();
+        self.v8rt = V8Runtime::default();
+        drop(isolate);
+        self.watchdog.heap_full.store(0, Ordering::Relaxed);
 
         self.ctx_usable = false;
         self.process_valid = false;
@@ -465,9 +502,12 @@ impl JSEngine {
         }
         ensure_v8_initialized();
 
-        let params = v8::CreateParams::default().heap_limits(0, JSE_V8_MAX_HEAP_BYTES);
+        let params = v8::CreateParams::default()
+            .heap_limits(0, JSE_V8_MAX_HEAP_BYTES)
+            .array_buffer_allocator(capped_allocator());
         let mut isolate = v8::Isolate::new(params);
         self.watchdog.set_handle(Some(isolate.thread_safe_handle()));
+        isolate.add_near_heap_limit_callback(near_heap_limit, Arc::as_ptr(&self.watchdog) as *mut c_void);
 
         let ok = {
             let scope = &mut v8::HandleScope::new(&mut isolate);
@@ -567,29 +607,34 @@ impl JSEngine {
         scope: &mut v8::HandleScope,
         global: v8::Local<v8::Object>,
     ) -> bool {
-        let k_rt = v8::String::new(scope, "__rt").unwrap();
-        let rt_obj = global
-            .get(scope, k_rt.into())
-            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
-        let rt = match rt_obj {
-            Some(o) => o,
-            None => {
+        let media_files = self.media_files_json.as_deref();
+        let found = run_watched(scope, &self.watchdog, JSE_LIMIT_COMPILE, "runtime", None, |tc| {
+            let k_rt = v8::String::new(tc, "__rt")?;
+            let v = global.get(tc, k_rt.into())?;
+            let Ok(rt) = v8::Local::<v8::Object>::try_from(v) else { return Some(None) };
+            let fn_host_reset = get_fn_prop(tc, rt, "onHostReset")?;
+            let fn_deliver_media = get_fn_prop(tc, rt, "deliverMedia")?;
+            let fn_set_media_files = get_fn_prop(tc, rt, "setMediaFiles")?;
+            if let (Some(f), Some(json)) = (fn_set_media_files, media_files) {
+                let arg = v8::String::new(tc, json)?;
+                f.call(tc, rt.into(), &[arg.into()])?;
+            }
+            Some(Some((rt, fn_host_reset, fn_deliver_media, fn_set_media_files)))
+        });
+        let (rt, fn_host_reset, fn_deliver_media, fn_set_media_files) = match found {
+            Ok(Some(f)) => f,
+            Ok(None) => {
                 self.status_set(
                     true,
                     "runtime error: runtime.js did not define __rt".to_string(),
                 );
                 return false;
             }
+            Err(msg) => {
+                self.status_set(true, msg);
+                return false;
+            }
         };
-
-        let fn_host_reset = get_fn_prop(scope, rt, "onHostReset");
-        let fn_deliver_media = get_fn_prop(scope, rt, "deliverMedia");
-        let fn_set_media_files = get_fn_prop(scope, rt, "setMediaFiles");
-
-        if let (Some(f), Some(ref json)) = (fn_set_media_files, &self.media_files_json) {
-            let arg = v8::String::new(scope, json).unwrap();
-            let _ = f.call(scope, rt.into(), &[arg.into()]);
-        }
 
         self.v8rt.rt = Some(v8::Global::new(scope, rt));
         self.v8rt.fn_host_reset = fn_host_reset.map(|f| v8::Global::new(scope, f));
@@ -611,7 +656,11 @@ impl JSEngine {
                     Some(" \u{2014} the patch runs without it"),
                     |tc| eval_script(tc, &lib_src, &lib_name),
                 ) {
-                    self.status_setc(true, true, msg);
+                    self.status_setc(true, true, msg.clone());
+                    if self.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+                        self.status_set(true, msg);
+                        return false;
+                    }
                     return true;
                 }
             }
@@ -650,7 +699,6 @@ impl JSEngine {
             self.prev_values[i] = load_f32(&self.param_values[i]);
         }
         self.sync_params_to_v8();
-        self.staging_values_changed = false;
         self.decls_open = true;
 
         let compiled_hooks = {
@@ -658,7 +706,13 @@ impl JSEngine {
             let ctx = v8::Local::new(scope, &ctx_global);
             let scope = &mut v8::ContextScope::new(scope, ctx);
 
-            match run_watched(
+            let keep_running = |tc: &mut v8::TryCatch<v8::HandleScope>| {
+                let f = eval_script(tc, JSE_KEEP, "runtime.js")?;
+                v8::Local::<v8::Function>::try_from(f).ok().map(|f| v8::Global::new(tc, f))
+            };
+            let restore = run_watched(scope, &self.watchdog, JSE_LIMIT_BLOCK, "runtime", None, keep_running).ok();
+
+            let hooks = match run_watched(
                 scope,
                 &self.watchdog,
                 JSE_LIMIT_COMPILE,
@@ -671,13 +725,24 @@ impl JSEngine {
                     None
                 }
                 Ok(result_val) => self.extract_and_init_hooks(scope, result_val, keep),
+            };
+            if let (None, Some(f)) = (&hooks, restore) {
+                let f = v8::Local::new(scope, f);
+                let _ = run_watched(scope, &self.watchdog, JSE_LIMIT_BLOCK, "runtime", None, |tc| {
+                    let undef = v8::undefined(tc).into();
+                    f.call(tc, undef, &[])
+                });
             }
+            hooks
         };
 
         self.decls_open = false;
         let (new_init, new_process, new_reset) = match compiled_hooks {
             Some(h) => h,
-            None => return,
+            None => {
+                self.sync_params_to_v8();
+                return;
+            }
         };
 
         self.v8rt.fn_init = new_init;
@@ -723,10 +788,20 @@ impl JSEngine {
                 return None;
             }
         };
-        let new_init = get_fn_prop(scope, hooks, "init");
-        let new_process = match get_fn_prop(scope, hooks, "process") {
-            Some(p) => p,
-            None => {
+        let found = run_watched(scope, &self.watchdog, JSE_LIMIT_COMPILE, "compile", Some(keep), |tc| {
+            Some((
+                get_fn_prop(tc, hooks, "init")?,
+                get_fn_prop(tc, hooks, "process")?,
+                get_fn_prop(tc, hooks, "reset")?,
+            ))
+        });
+        let (new_init, new_process, new_reset) = match found {
+            Ok((init, Some(process), reset)) => (init, process, reset),
+            Err(msg) => {
+                self.status_set(true, msg);
+                return None;
+            }
+            Ok((_, None, _)) => {
                 self.status_set(
                     true,
                     format!(
@@ -737,7 +812,6 @@ impl JSEngine {
                 return None;
             }
         };
-        let new_reset = get_fn_prop(scope, hooks, "reset");
 
         if let Some(init_fn) = new_init {
             let sr = self.sample_rate;
@@ -799,24 +873,18 @@ impl JSEngine {
                 let fn_del = v8::Local::new(scope, fn_del_g);
                 let rt = v8::Local::new(scope, rt_g);
                 for d in deliveries {
-                    let chans_arr = v8::Array::new(scope, d.channels as i32);
-                    for c in 0..(d.channels as usize) {
-                        let samples = &d.data[c];
-                        let ab = v8::ArrayBuffer::new(scope, samples.len() * 4);
-                        if let Some(p) = ab.get_backing_store().data() {
-                            if !samples.is_empty() {
-                                unsafe {
-                                    ptr::copy_nonoverlapping(
-                                        samples.as_ptr(),
-                                        p.as_ptr() as *mut f32,
-                                        samples.len(),
-                                    );
-                                }
-                            }
-                        }
-                        let ta = v8::Float32Array::new(scope, ab, 0, samples.len()).unwrap();
-                        chans_arr.set_index(scope, c as u32, ta.into());
+                    let mut chans = Vec::with_capacity(d.channels as usize);
+                    for samples in d.data {
+                        // The array takes the samples over. Not ArrayBuffer::new(): it aborts the
+                        // process when the patch's typed arrays leave no room.
+                        let n = samples.len();
+                        let bytes = v8::ArrayBuffer::new_backing_store_from_bytes(Box::new(Samples(samples)));
+                        let ab = v8::ArrayBuffer::with_backing_store(scope, &bytes.make_shared());
+                        let ta = v8::Float32Array::new(scope, ab, 0, n).unwrap();
+                        chans.push(ta.into());
                     }
+                    // Not set_index(): a patch can put a setter on Array.prototype.
+                    let chans_arr = v8::Array::new_with_elements(scope, &chans);
                     let name_s = v8::String::new(scope, &d.name).unwrap();
                     let err_s = v8::String::new(scope, &d.error).unwrap();
                     let sr_n = v8::Number::new(scope, d.sample_rate);
@@ -880,17 +948,22 @@ impl JSEngine {
         let scope = &mut v8::HandleScope::new(isolate);
         let ctx = v8::Local::new(scope, &ctx_global);
         let scope = &mut v8::ContextScope::new(scope, ctx);
-        let tc = &mut v8::TryCatch::new(scope);
-        let ok = compile_script_only(tc, source, url_name).is_some();
-        if !ok {
-            let msg = format_trycatch(
-                tc,
-                "library",
-                Some(" \u{2014} the previous library is still running"),
-            );
-            self.status_setc(true, true, msg);
+        // Nothing runs, but describing the error can: the patch may have replaced its toString().
+        let checked = run_watched(
+            scope,
+            &self.watchdog,
+            JSE_LIMIT_COMPILE,
+            "library",
+            Some(" \u{2014} the previous library is still running"),
+            |tc| compile_script_only(tc, source, url_name),
+        );
+        match checked {
+            Ok(_) => true,
+            Err(msg) => {
+                self.status_setc(true, true, msg);
+                false
+            }
         }
-        ok
     }
 
     pub fn process_block(&mut self, frames_req: u32) -> bool {
@@ -960,6 +1033,10 @@ impl JSEngine {
             self.needs_rebuild = true;
         }
 
+        if self.muted && !self.needs_rebuild {
+            return false;
+        }
+        self.muted = false;
         if self.v8rt.isolate.is_none() && !self.create_context() {
             return false;
         }
@@ -975,6 +1052,10 @@ impl JSEngine {
         if self.needs_rebuild {
             self.needs_rebuild = false;
             self.compile_in_scope(&mut isolate);
+            if self.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+                self.v8rt.isolate = Some(isolate);
+                return false;
+            }
         }
 
         if self.ctx_usable {

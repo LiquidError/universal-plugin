@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,12 +52,15 @@ public:
     // IPluginViewObserver (called from plugin / FileSync / ControlServer / AISession)
     void onCodeChanged(const std::string& code, bool fromFile, bool undoableReplace) override;
     void pushShippedCode(const std::string& code);
+    void pushUnsavedPatch();
+    void pushMediaData(const std::string& name);
     nlohmann::json unsavedForPage(bool library) const;  // what was typed and not saved, or null
     void onLibraryCodeChanged(const std::string& code, bool fromFile) override;
     void onPatchFilesChanged() override;
     void onLibraryFilesChanged() override;
     void onMediaFilesChanged() override;
     void onMediaFileModified(const std::string& name) override;
+    void onMediaDecoded(const std::string& name, const std::string& err) override;
     void onParamDeclsChanged() override;
     void onHostLog(const std::string& line) override;
     void onChatEvent(const nlohmann::json& ev) override;
@@ -133,9 +137,20 @@ private:
     int lastPeakPct_ = -1;
     uint64_t lastLoadTickMs_ = 0;
 
-    std::mutex queueMu_;
-    std::queue<std::function<void()>> uiQueue_;
+    // Work for the UI thread. Shared, so a thread that outlives the window can still try to post: after
+    // close() nothing is taken, and nothing that was waiting runs.
+    struct UiQueue {
+        std::mutex mu;
+        std::queue<std::function<void()>> work;
+        HWND hwnd = nullptr;
+        bool post(std::function<void()> fn);
+        void open(HWND h);
+        void close();
+        std::queue<std::function<void()>> take();
+    };
+    std::shared_ptr<UiQueue> ui_;
     std::vector<std::string> pendingLogs_;
+    std::set<std::string> mediaWanted_;  // samples the page waits for while they are decoded
 
     // Shared lifetime token captured by value in all WebView2 async COM callbacks (prevents UAF on close-during-init)
     std::shared_ptr<std::atomic<bool>> aliveToken_;

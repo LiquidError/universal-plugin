@@ -77,9 +77,10 @@ public:
     // Patches & examples
     std::vector<std::string> patchNames() const;
     bool readPatch(const std::string& name, std::string& out) const;
+    bool patchIsMissing(const std::string& name) const;  // gone, and not only locked for a moment
     bool writePatch(const std::string& name, const std::string& source);
     bool createPatch(const std::string& name, const std::string& source);
-    bool deletePatch(const std::string& name);
+    bool deletePatch(const std::string& name);  // false, and the file stays, if its copy in history/ fails
     // Saves `source` as a new file named after its title and returns the name, or "" if it couldn't.
     // A file that already holds the same code is used as it is.
     std::string keepPatch(const std::string& source);
@@ -113,8 +114,8 @@ public:
     bool writeMedia(const std::string& name, const std::vector<std::vector<float>>& channels,
                     uint32_t frames, double sampleRate, std::string& err);
 
-    // Periodic poll from main/UI timer (checks external file edits every ~1.5s)
-    void pollChanges();
+    // From a timer on the main thread: looks for edits made outside.
+    void pollChanges(uint64_t everyMs = 1500);  // does nothing when the last one was less than that ago
 
     // Callbacks (invoked outside mu_ lock during pollChanges)
     std::function<void(const std::string& source)> onLibraryChanged;
@@ -125,7 +126,8 @@ public:
 
     // Utilities
     static bool readTextFile(const std::filesystem::path& p, std::string& out);
-    static bool writeTextFile(const std::filesystem::path& p, const std::string& text);
+    // `replace` false: fails if the file exists, also when another instance makes it at the same moment.
+    static bool writeTextFile(const std::filesystem::path& p, const std::string& text, bool replace = true);
     static std::string fingerprintShort(const std::filesystem::path& dir);
 
 private:
@@ -135,6 +137,7 @@ private:
                                        const std::string& fallbackName,
                                        const std::string& note) const;
     void installBundledDefaultLocked();
+    std::string addLibraryLocked(const std::string& name, const std::filesystem::path& from);
     void refreshSnapshotsLocked();
     std::filesystem::path patchPathForLocked(const std::string& name) const;
     std::string stemForFileLocked(const std::string& file) const;

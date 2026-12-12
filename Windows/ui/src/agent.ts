@@ -16,14 +16,14 @@ declare global {
     agent?: typeof agent;
     __upAgentDispatch?: (reqJson: string) => void;
     __upPostNative?: (msg: Record<string, unknown>) => void;
-    __upCanvasDispatch?: (cmd: Record<string, unknown>) => Record<string, unknown>;
+    __upCanvasDispatch?: (cmd: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
   }
 }
 
 Object.assign(window, { agent });
 
 // Called by native C++ UPWebView to run @ui-sdk agent & Canvas commands and post results back over WebMessage.
-window.__upAgentDispatch = (reqJson: string) => {
+window.__upAgentDispatch = async (reqJson: string) => {
   let req: PendingAgentReq;
   try {
     req = JSON.parse(reqJson) as PendingAgentReq;
@@ -45,7 +45,7 @@ window.__upAgentDispatch = (reqJson: string) => {
         reply(false, { error: "Canvas controller is not mounted" });
         return;
       }
-      const res = window.__upCanvasDispatch(
+      const res = await window.__upCanvasDispatch(
         (req.payload as Record<string, unknown>) ?? { action: "getCanvas" }
       );
       reply(res.ok !== false, res);
@@ -59,7 +59,7 @@ window.__upAgentDispatch = (reqJson: string) => {
     try {
       const canvasInfo =
         typeof window.__upCanvasDispatch === "function"
-          ? window.__upCanvasDispatch({ action: "getCanvas" })
+          ? await window.__upCanvasDispatch({ action: "getCanvas" })
           : null;
       reply(true, {
         components: agent.snapshot(),

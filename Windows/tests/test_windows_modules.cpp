@@ -1,5 +1,5 @@
 // Native C++ unit tests for Windows port modules:
-// UPWinUtils, UPMediaCodec, UPFileSyncWin, UPControlServer.
+// UPWinUtils, UPMediaCodec, UPFileSyncWin, UPUnsavedEdits, UPMidiBlock, UPHttpClient, UPControlServer.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -8,6 +8,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,11 +17,14 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "UPControlServer.h"
 #include "UPFileSyncWin.h"
+#include "UPHttpClient.h"
 #include "UPMediaCodec.h"
+#include "UPMidiBlock.h"
 #include "UPUnsavedEdits.h"
 #include "UPWinUtils.h"
 
@@ -85,6 +90,11 @@ static void testWinUtils() {
     CHECK(!up::isValidModelName("gemini?key=leak"), "query injection model rejected");
     CHECK(!up::isValidModelName("bad\r\nHeader: x"), "CRLF model rejected");
     CHECK(!up::isValidModelName(""), "empty model rejected");
+
+    CHECK(up::replaceAll("{{name}} and {{name}}", "{{name}}", "a {{name}} b") == "a {{name}} b and a {{name}} b",
+          "replaceAll doesn't replace in what it put there");
+    CHECK(up::stagingPathFor("C:/x/a.js") != up::stagingPathFor("C:/x/a.js") && up::stagingPathFor("C:/x/a.js").parent_path() == fs::path("C:/x"),
+          "every write has a temporary file of its own, next to the target");
 
     CHECK(up::stripCRLF("abc\r\ndef\n") == "abcdef", "stripCRLF removes CR and LF");
     CHECK(up::normalizeLF("a\r\nb\rc") == "a\nb\nc", "normalizeLF normalizes CRLF and CR");
@@ -248,6 +258,53 @@ static void testMediaCodec() {
     fs::remove_all(tmp, ec);
 }
 
+static void testMediaLimits() {
+    fs::path dir = makeTempDir("up-media-limits");
+    const auto wav = [&](const char* name, uint32_t bytes) {  // silent 8-bit mono
+        fs::path p = dir / name;
+        std::ofstream f(p, std::ios::binary);
+        const auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        const auto u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        f.write("RIFF", 4); u32(36 + bytes); f.write("WAVEfmt ", 8); u32(16);
+        u16(1); u16(1); u32(8000); u32(8000); u16(1); u16(8);
+        f.write("data", 4); u32(bytes);
+        f.close();
+        fs::resize_file(p, 44ull + bytes);
+        return p;
+    };
+    up::MediaBuffer buf;
+    std::string err;
+    CHECK(up::decodeAudioFile(wav("ok.wav", 70000), buf, err) && buf.frames == 70000, "a file longer than one piece is read whole");
+    err.clear();
+    CHECK(!up::decodeAudioFile(wav("long.wav", 64 * 1024 * 1024 + 1), buf, err) && err.find("too long") != std::string::npos,
+          "a sample that is too long is refused (" + err + ")");
+    const auto mp3 = [&](const char* name, int frames) {  // silent, 96 bytes for 1152 samples
+        fs::path p = dir / name;
+        std::ofstream f(p, std::ios::binary);
+        std::string frame(96, '\0');
+        frame[0] = char(0xFF); frame[1] = char(0xFB); frame[2] = char(0x14); frame[3] = char(0xC4);
+        for (int i = 0; i < frames; i++) f.write(frame.data(), frame.size());
+        return p;
+    };
+    CHECK(up::decodeAudioFile(mp3("ok.mp3", 100), buf, err) && buf.frames > 100000, "reads an MP3 (" + err + ")");
+    err.clear();
+    CHECK(!up::decodeAudioFile(mp3("long.mp3", 64 * 1024 * 1024 / 1152 + 50), buf, err) && err.find("too long") != std::string::npos,
+          "a small file that unpacks to hours is refused (" + err + ")");
+    const fs::path out = dir / "held.wav";
+    std::vector<std::vector<float>> one{{0.5f, 0.25f}};
+    CHECK(up::encodeFloatWavFile(out, one, 2, 48000, err) && up::decodeAudioFile(out, buf, err) && buf.frames == 2, "writes a WAV");
+    HANDLE h = CreateFileW(out.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(!up::encodeFloatWavFile(out, {{1.0f}}, 1, 48000, err), "reports a WAV it can't replace");
+    CloseHandle(h);
+    CHECK(up::decodeAudioFile(out, buf, err) && buf.frames == 2, "and leaves the one that was there");
+    h = CreateFileW(out.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    std::thread release([&] { Sleep(20); CloseHandle(h); });
+    CHECK(up::encodeFloatWavFile(out, {{1.0f}}, 1, 48000, err), "a WAV another program holds for a moment is replaced");
+    release.join();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 static void testFileSyncSecurity() {
     fs::path tmp = makeTempDir("up-filesync-test");
     fs::path bundled = tmp / "bundled";
@@ -330,6 +387,250 @@ static void testFileSyncSecurity() {
     fs::remove_all(tmp, ec);
 }
 
+static void testFileSyncFailures() {
+    fs::path tmp = makeTempDir("up-filesync-fail");
+    fs::path bundled = tmp / "bundled", empty = tmp / "empty", root = tmp / "root";
+    fs::create_directories(bundled);
+    fs::create_directories(empty);
+    up::FileSyncWin::writeTextFile(bundled / "library.js", "let a = 1;\n");
+    up::FileSyncWin::writeTextFile(bundled / "name.txt", "Default\n");
+    up::FileSyncWin::writeTextFile(empty / "library.js", "// empty\n");
+    up::FileSyncWin sync(bundled, empty, root);
+
+    const auto hold = [](const fs::path& p) {  // as another program that lets nobody in
+        return CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    const auto poll = [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+        sync.pollChanges();
+    };
+
+    std::string out;
+    CHECK(sync.createPatch("Mine.js", "// 1\n") && !sync.createPatch("Mine.js", "// 2\n") && sync.readPatch("Mine.js", out) && out == "// 1\n",
+          "createPatch never overwrites a patch");
+
+    int removed = 0;
+    std::string seen;
+    sync.onLinkedPatchChanged = [&](const std::string& source, bool gone) { gone ? void(removed++) : void(seen = source); };
+    sync.setLinkedPatch("Mine.js");
+    poll();
+    const fs::path file = root / "patches" / "Mine.js";
+    HANDLE h = hold(file);
+    CHECK(h != INVALID_HANDLE_VALUE, "the test holds the patch file");
+    poll();
+    CHECK(removed == 0 && sync.linkedPatch() == "Mine.js", "a locked patch file stays linked");
+    CHECK(!sync.writePatch("Mine.js", "// 3\n"), "a save to a locked file is reported");
+    CHECK(!sync.readPatch("Mine.js", out) && !sync.patchIsMissing("Mine.js") && sync.patchIsMissing("Gone.js"), "a locked patch isn't a missing one");
+    CloseHandle(h);
+    CHECK(sync.readPatch("Mine.js", out) && out == "// 1\n", "a failed save leaves the file as it was");
+    std::error_code ec;
+    const fs::path copies = root / "history" / "Mine";  // a file where the copy's folder has to go
+    fs::remove_all(copies, ec);
+    up::FileSyncWin::writeTextFile(copies, "x");
+    CHECK(!sync.deletePatch("Mine.js") && fs::exists(file), "a patch whose copy can't be made isn't deleted");
+    fs::remove(copies, ec);
+    up::FileSyncWin::writeTextFile(file, "// from outside\n");
+    poll();
+    CHECK(seen == "// from outside\n" && removed == 0, "an outside edit still arrives after that");
+    fs::remove(file, ec);
+    poll();
+    CHECK(removed == 1, "a deleted patch file is reported");
+
+    size_t left = 0;
+    for (const auto& e : fs::recursive_directory_iterator(root, ec)) left += e.path().extension() == L".tmp";
+    CHECK(left == 0, "a failed save leaves no temporary files");
+
+    const std::string id = sync.createLibraryNamed("Lab");
+    const fs::path js = root / "libraries" / id / "library.js";
+    sync.setLibraryRef(up::LibraryRef{id, ""});
+    std::string library = "none yet";
+    sync.onLibraryChanged = [&](const std::string& source) { library = source; };
+    h = hold(js);
+    CHECK(h != INVALID_HANDLE_VALUE, "the test holds the library file");
+    poll();
+    CHECK(library == "none yet" && sync.readLibrary() == "// empty\n", "a locked library keeps the content it had");
+    CloseHandle(h);
+    h = CreateFileW(js.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);  // can be copied, not moved
+    CHECK(h != INVALID_HANDLE_VALUE && !sync.deleteLibrary(id), "a library that can't be moved is reported");
+    CloseHandle(h);
+    const auto count = [&] {
+        size_t n = 0;
+        for (const auto& e : fs::recursive_directory_iterator(root, ec)) n += e.path().filename() == L"library.js" && e.path().string().find("library-versions") == std::string::npos;
+        return n;
+    };
+    CHECK(count() == 1 && fs::exists(js), "a library that can't be moved to the backups isn't lost or doubled");
+
+    // Another instance deletes the library this one plays with
+    up::FileSyncWin other(bundled, empty, root);
+    CHECK(other.deleteLibrary(id), "another instance deletes the library");
+    poll();
+    CHECK(library == "let a = 1;\n" && sync.library().ref.id == "default", "an instance whose library is deleted goes on with the default (" + library + ")");
+    CHECK(sync.libraryStampLine().find(id) != std::string::npos, "a save meanwhile doesn't move the patch to the default");
+    for (const auto& e : fs::directory_iterator(root / "backups" / "deleted libraries", ec)) {
+        fs::create_directories(js.parent_path(), ec);
+        fs::copy(e.path(), js.parent_path(), fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    }
+    poll();
+    CHECK(library == "// empty\n" && sync.library().ref.id == id && sync.library().yours, "a library that comes back is used again");
+
+    const fs::path once = tmp / "once.txt";
+    CHECK(up::FileSyncWin::writeTextFile(once, "1", false) && !up::FileSyncWin::writeTextFile(once, "2", false) &&
+              up::FileSyncWin::readTextFile(once, out) && out == "1",
+          "writing without replacing leaves a file that is there");
+    h = hold(once);
+    std::thread release([&] { Sleep(20); CloseHandle(h); });
+    CHECK(up::FileSyncWin::writeTextFile(once, "3"), "a file held for a moment is still saved");
+    release.join();
+    std::ofstream(once, std::ios::binary) << "// caf\xE9";  // as an editor saves it in Windows' own encoding
+    CHECK(up::FileSyncWin::readTextFile(once, out) && nlohmann::json(out).dump().find("caf") != std::string::npos,
+          "a file that isn't UTF-8 is read as text JSON can hold");
+    CHECK(up::ensureUtf8("caf\xC3\xA9") == "caf\xC3\xA9", "UTF-8 is left as it is");
+    CHECK(up::ensureUtf8("caf\xC3\xA9 \xE9!") == "caf\xC3\xA9 \xEF\xBF\xBD!", "one wrong byte in a UTF-8 file changes nothing else");
+    h = CreateFileW(once.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(LockFile(h, 0, 0, 4, 0) && !up::FileSyncWin::readTextFile(once, out), "a file that opens but can't be read isn't an empty one");
+    CloseHandle(h);
+
+    const fs::path installed = root / "library-versions" / "default" / up::FileSyncWin::fingerprintShort(bundled);
+    fs::remove(installed / "library.js", ec);  // as a copy that stopped halfway
+    up::FileSyncWin again(bundled, empty, root);
+    CHECK(up::FileSyncWin::readTextFile(installed / "library.js", out) && out == "let a = 1;\n", "a default library that was copied halfway is completed");
+    size_t staging = 0;
+    for (const auto& e : fs::recursive_directory_iterator(root, ec)) staging += e.path().extension() == L".tmp";
+    CHECK(staging == 0, "installing leaves no staging folder");
+
+    fs::remove_all(tmp, ec);
+}
+
+static void testMidiBlock() {
+    up::MidiBlock block;
+    std::string order;
+    const auto push = [&](uint32_t offset, const uint8_t* bytes, uint32_t) { order += std::to_string(offset) + ":" + std::to_string(bytes[0]) + " "; };
+    const uint8_t cc[3] = {176, 1, 2}, on[3] = {144, 60, 100}, off[3] = {128, 60, 0}, bend[3] = {224, 0, 64};
+    block.add(300, cc, 3);
+    block.add(0, bend, 3);
+    block.add(300, on, 3);
+    block.add(10, on, 3);
+    block.add(10, off, 3);
+    block.flush(push);
+    CHECK(order == "0:224 10:144 10:128 300:176 300:144 ", "MIDI comes out in time order, and in the order it came at the same time");
+    order.clear();
+    block.flush(push);
+    CHECK(order.empty(), "a flushed block is empty");
+    for (int i = 0; i < 600; i++) block.add(0, on, 3);
+    int n = 0;
+    block.flush([&](uint32_t, const uint8_t*, uint32_t) { n++; });
+    CHECK(n == 512, "too much MIDI is dropped, not written past the end");
+}
+
+// Answers one request with `reply`, then holds the connection open until the client leaves.
+struct OneShotServer {
+    SOCKET listener = INVALID_SOCKET;
+    uint16_t port = 0;
+    std::atomic<bool> over{false};
+    std::thread thread;
+    explicit OneShotServer(std::string reply, bool closes) {
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(listener, reinterpret_cast<sockaddr*>(&a), sizeof a);
+        listen(listener, 1);
+        int len = sizeof a;
+        getsockname(listener, reinterpret_cast<sockaddr*>(&a), &len);
+        port = ntohs(a.sin_port);
+        thread = std::thread([this, reply = std::move(reply), closes] {
+            SOCKET c = accept(listener, nullptr, nullptr);
+            char buf[4096];
+            std::string got;
+            while (got.find("\r\n\r\nbody") == std::string::npos) {
+                int n = received(c, buf, sizeof buf);
+                if (n <= 0) break;
+                got.append(buf, n);
+            }
+            if (!reply.empty()) send(c, reply.data(), static_cast<int>(reply.size()), 0);
+            while (!closes && received(c, buf, sizeof buf) > 0) {}
+            closesocket(c);
+        });
+    }
+    ~OneShotServer() {
+        over = true;
+        closesocket(listener);  // ends accept() when the client never came
+        thread.join();
+    }
+    // WinHTTP can keep a connection open for a while after its request was closed.
+    int received(SOCKET c, char* buf, int size) {
+        while (c != INVALID_SOCKET && !over) {
+            fd_set waiting;
+            FD_ZERO(&waiting);
+            FD_SET(c, &waiting);
+            timeval wait{0, 50 * 1000};
+            const int ready = select(0, &waiting, nullptr, nullptr, &wait);
+            if (ready != 0) return ready < 0 ? -1 : recv(c, buf, size, 0);
+        }
+        return -1;
+    }
+};
+
+static void testHttpClient() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    up::HttpCancelToken token;
+    std::string got;
+    const auto post = [&](uint16_t port) {
+        got.clear();
+        return up::winHttpPostSSE(L"127.0.0.1", L"/v1", {L"Content-Type: application/json"}, "body", token,
+                                  [&](const std::string& d) { got += d + "|"; }, port, false);
+    };
+    {
+        OneShotServer s(head + "event: x\ndata: {\"a\":1}\n\ndata: two\r\n\r\ndata: [DONE]\n\n", true);
+        auto r = post(s.port);
+        CHECK(r.ok && r.statusCode == 200 && got == "{\"a\":1}|two|", "reads a stream (" + r.transportError + ", " + got + ")");
+    }
+    {
+        OneShotServer s("HTTP/1.1 400 Bad Request\r\nContent-Length: 5\r\n\r\nwrong", true);
+        auto r = post(s.port);
+        CHECK(!r.ok && r.statusCode == 400 && r.errorBody == "wrong", "keeps the body of an error");
+    }
+    // Stop while nothing has arrived, and while a stream is open
+    for (const std::string& reply : {std::string(), head + "data: first\n\n"}) {
+        for (int i = 0; i < 25; i++) {
+            OneShotServer s(reply, false);
+            token.reset();
+            std::thread stopper([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(i * 3));
+                token.cancel();
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = post(s.port);
+            stopper.join();
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (r.ok || r.transportError != "cancelled" || secs > 2) {
+                CHECK(false, "cancel ends the request at once (" + r.transportError + ", " + std::to_string(secs) + " s)");
+                return;
+            }
+        }
+    }
+    CHECK(true, "cancel ends the request at once");
+    const auto t0 = std::chrono::steady_clock::now();
+    SOCKET quiet = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(quiet, reinterpret_cast<sockaddr*>(&a), sizeof a);
+    listen(quiet, 1);
+    int len = sizeof a;
+    getsockname(quiet, reinterpret_cast<sockaddr*>(&a), &len);
+    auto r = post(ntohs(a.sin_port));
+    const bool quick = std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1);
+    fd_set waiting;
+    FD_ZERO(&waiting);
+    FD_SET(quiet, &waiting);
+    timeval wait{0, 200 * 1000};
+    CHECK(r.transportError == "cancelled" && quick && select(0, &waiting, nullptr, nullptr, &wait) == 0, "a cancelled token starts nothing");
+    closesocket(quiet);
+}
+
 static std::string rawLoopbackHttp(uint16_t port, const std::string& reqBytes) {
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -353,6 +654,53 @@ static std::string rawLoopbackHttp(uint16_t port, const std::string& reqBytes) {
     }
     closesocket(s);
     return resp;
+}
+
+// A client that sends a request a byte at a time must not keep the DAW waiting when the plug-in goes.
+static void testControlServerStops() {
+    auto& srv = up::ControlServer::instance();
+    up::ControlTarget target;
+    target.id = "slow";
+    target.getSummary = []() { return nlohmann::json::object(); };
+    for (int round = 0; round < 3; round++) {
+        srv.registerTarget(target.id, target);
+        const uint16_t port = srv.port();
+        CHECK(port != 0, "the server starts again");
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons(port);
+        connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a);
+        send(s, "GET /", 5, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const auto t0 = std::chrono::steady_clock::now();
+        srv.unregisterTarget(target.id);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(srv.port() == 0 && secs < 1, "stops while a request is still arriving (" + std::to_string(secs) + " s)");
+        closesocket(s);
+    }
+
+    // Left alone, such a client is let go after a while, and one without valid text doesn't end the server.
+    target.getSummary = []() { return nlohmann::json{{"name", "caf\xE9"}}; };
+    srv.registerTarget(target.id, target);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(srv.port());
+    connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a);
+    send(s, "GET /", 5, 0);
+    DWORD patience = 15000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&patience), sizeof patience);
+    char answer[256];
+    const int n = recv(s, answer, sizeof answer, 0);
+    CHECK(n >= 0 || WSAGetLastError() != WSAETIMEDOUT, "a client that stops halfway is let go");
+    closesocket(s);
+    const std::string head = " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(srv.port()) + "\r\nAuthorization: Bearer " + srv.authToken() + "\r\n\r\n";
+    rawLoopbackHttp(srv.port(), "GET /instances" + head);
+    CHECK(rawLoopbackHttp(srv.port(), "GET /health" + head).find("200 OK") != std::string::npos, "the server lives on after text JSON can't hold");
+    srv.unregisterTarget(target.id);
 }
 
 static void testControlServerSecurity() {
@@ -464,14 +812,25 @@ static void testUnsavedEdits() {
     CHECK(e.unreadBy(UnsavedEdits::Chat, "saved"), "typing on makes them unread again");
     e.clear();
     CHECK(!e.get("saved") && !e.unreadBy(UnsavedEdits::Chat, "saved"), "a save leaves no edits");
+
+    e.set("typed", "saved", "saved");
+    e.noteRead(UnsavedEdits::Chat, "typed");
+    e.clear();
+    e.set("typed", "saved", "saved");
+    CHECK(e.unreadBy(UnsavedEdits::Chat, "saved"), "what an agent read before a save doesn't count after it");
 }
 
 int main() {
     testWinUtils();
     testMediaCodec();
+    testMediaLimits();
+    testMidiBlock();
     testFileSyncSecurity();
+    testFileSyncFailures();
     testUnsavedEdits();
+    testHttpClient();
     testControlServerSecurity();
+    testControlServerStops();
 
     std::cout << "up_win_tests: " << gPass << " passed, " << gFail << " failed\n";
     return gFail == 0 ? 0 : 1;

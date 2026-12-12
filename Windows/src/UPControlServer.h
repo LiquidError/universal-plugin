@@ -66,10 +66,10 @@ private:
 
     void startLocked(std::unique_lock<std::mutex>& lk);
     void stopLocked(std::unique_lock<std::mutex>& lk);
-    void serverLoop();
+    void serverLoop(uintptr_t listenSock);  // owns the socket and closes it
     void handleClient(uintptr_t sock);
     void routeRequest(uintptr_t sock, const HttpRequest& req);
-    void writePortFile(uint16_t port, const std::string& token);
+    bool writePortFile(uint16_t port, const std::string& token);
     void removePortFile();
 
     mutable std::mutex mu_;
@@ -79,7 +79,6 @@ private:
     bool transitioning_ = false;
     std::atomic<uint16_t> port_{0};
     std::string authToken_;
-    uintptr_t listenSock_ = static_cast<uintptr_t>(~0ULL);
     std::thread thread_;
 };
 

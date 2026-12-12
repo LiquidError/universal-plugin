@@ -6,6 +6,7 @@
 #endif
 
 #include "UPAISession.h"
+#include "UPFileSyncWin.h"
 #include "UPWinUtils.h"
 
 #include <windows.h>
@@ -40,6 +41,7 @@ std::string AISession::loadApiKey(bool gemini) {
     if (!f) return {};
     std::ostringstream ss;
     ss << f.rdbuf();
+    f.close();  // Windows doesn't replace a file that is open, and an old key is replaced below
     std::string raw = trimStr(ss.str());
     if (raw.empty()) return {};
 
@@ -53,15 +55,7 @@ std::string AISession::loadApiKey(bool gemini) {
     if (raw.rfind("dpapi:", 0) != 0) {
         std::string clean = stripCRLF(raw);
         std::string enc;
-        if (dpapiEncryptToBase64(clean, enc)) {
-            fs::path tmp = p;
-            tmp += L".tmp";
-            {
-                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-                if (out) out << enc;
-            }
-            MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        }
+        if (dpapiEncryptToBase64(clean, enc)) FileSyncWin::writeTextFile(p, enc);  // the old file stays if it fails
         scrubString(raw);
         return clean;
     }
@@ -81,23 +75,12 @@ bool AISession::storeApiKey(const std::string& rawKey, const std::string& active
         scrubString(key);
         return false;
     }
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-
     std::string enc;
     bool encOk = dpapiEncryptToBase64(key, enc);
     scrubString(key);
     if (!encOk) return false;
 
-    fs::path p = dir / (gemini ? "gemini-api-key" : "anthropic-api-key");
-    fs::path tmp = p;
-    tmp += L".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        f << enc;
-    }
-    return MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    return FileSyncWin::writeTextFile(dir / (gemini ? "gemini-api-key" : "anthropic-api-key"), enc);
 }
 
 bool AISession::deleteApiKey(bool gemini) {
@@ -122,10 +105,14 @@ AISession::~AISession() {
 }
 
 void AISession::restoreState(const std::string& persistedJson) {
+    cancelToken_.cancel();  // a turn under way is about the project that was loaded before
+    std::lock_guard<std::mutex> lk(mu_);
+    conversation_++;
+    messages_.clear();
+    meta_ = json::object();
     if (persistedJson.empty()) return;
     try {
         json j = json::parse(persistedJson);
-        std::lock_guard<std::mutex> lk(mu_);
         if (j.contains("model") && j["model"].is_string()) {
             std::string m = j["model"].get<std::string>();
             if (m.rfind("gemini-2.", 0) == 0 || m.rfind("gemini-3", 0) == 0) m = "gemini-4-neon";
@@ -212,11 +199,11 @@ json AISession::historyForPage() const {
 }
 
 void AISession::cancel() {
-    cancelToken_.cancel(); // immediately closes active WinHTTP handle without blocking UI thread
+    cancelToken_.cancel();
 }
 
 void AISession::stop() {
-    cancelToken_.cancel(); // immediately closes active WinHTTP handle -> unblocks worker in ms
+    cancelToken_.cancel();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -251,6 +238,7 @@ void AISession::sendPrompt(const std::string& userText) {
         model = model_;
         effort = effort_;
         showThinking = showThinking_;
+        turnConversation_ = conversation_;
     }
 
     cancelToken_.reset();
@@ -862,6 +850,7 @@ bool AISession::runGeminiRound(
     std::string accText;
     std::string accTextSig;
     std::string accThought;
+    std::string finishReason, blockReason;
     int callSeq = 0;
     int promptTokens = 0, outTokens = 0;
 
@@ -878,8 +867,12 @@ bool AISession::runGeminiRound(
                     promptTokens = ev["usageMetadata"].value("promptTokenCount", promptTokens);
                     outTokens = ev["usageMetadata"].value("candidatesTokenCount", outTokens);
                 }
+                if (ev.contains("promptFeedback") && ev["promptFeedback"].is_object()) {
+                    blockReason = ev["promptFeedback"].value("blockReason", blockReason);
+                }
                 if (!ev.contains("candidates") || !ev["candidates"].is_array() || ev["candidates"].empty()) return;
                 const auto& cand = ev["candidates"][0];
+                finishReason = cand.value("finishReason", finishReason);
                 if (cand.contains("content") && cand["content"].contains("parts") && cand["content"]["parts"].is_array()) {
                     for (const auto& part : cand["content"]["parts"]) {
                         bool isThought = part.value("thought", false);
@@ -947,6 +940,11 @@ bool AISession::runGeminiRound(
         return false;
     }
 
+    if (!blockReason.empty()) outError = "Gemini refused the request (" + blockReason + ")";
+    else if (finishReason.empty()) outError = "Gemini's answer was cut off. Try again.";
+    else if (finishReason != "STOP" && finishReason != "MAX_TOKENS") outError = "Gemini stopped the answer (" + finishReason + ")";
+    if (!outError.empty()) return false;
+
     std::vector<json> finalBlocks;
     if (!accThought.empty()) finalBlocks.push_back({{"type", "thinking"}, {"thinking", accThought}});
     if (!accText.empty() || !accTextSig.empty()) {
@@ -957,12 +955,17 @@ bool AISession::runGeminiRound(
     bool hasTool = !outBlocks.empty();
     for (auto& b : outBlocks) finalBlocks.push_back(std::move(b));
     outBlocks = std::move(finalBlocks);
-    outStopReason = hasTool ? "tool_use" : "end_turn";
+    outStopReason = finishReason == "MAX_TOKENS" ? "max_tokens" : hasTool ? "tool_use" : "end_turn";
 
     if (host_.emitEvent && (promptTokens > 0 || outTokens > 0)) {
         host_.emitEvent({{"ev", "usage"}, {"model", model}, {"input", promptTokens}, {"output", outTokens}});
     }
     return true;
+}
+
+void AISession::noteWrite(const std::string& toolId, json note) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (turnIsCurrentLocked()) meta_[toolId] = std::move(note);
 }
 
 json AISession::executeTool(const std::string& toolId, const std::string& name, const json& input) {
@@ -1061,10 +1064,7 @@ json AISession::executeTool(const std::string& toolId, const std::string& name, 
         std::string libErr = res.value("libraryError", "");
         bool ok = res.value("ok", false) && !(file == "library" && !libErr.empty());
         std::string summary = (!libErr.empty() && file == "library") ? libErr : res.value("status", "");
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            meta_[toolId] = {{"file", file}, {"ok", ok}, {"status", summary}, {"snapshotPath", snap}};
-        }
+        noteWrite(toolId, {{"file", file}, {"ok", ok}, {"status", summary}, {"snapshotPath", snap}});
         if (host_.emitEvent) {
             host_.emitEvent({
                 {"ev", "toolDone"}, {"id", toolId}, {"name", name}, {"file", file},
@@ -1092,10 +1092,7 @@ json AISession::executeTool(const std::string& toolId, const std::string& name, 
         std::string libErr = res.value("libraryError", "");
         bool ok = res.value("ok", false) && !(file == "library" && !libErr.empty());
         std::string summary = (!libErr.empty() && file == "library") ? libErr : res.value("status", "");
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            meta_[toolId] = {{"file", file}, {"ok", ok}, {"status", summary}, {"snapshotPath", snap}};
-        }
+        noteWrite(toolId, {{"file", file}, {"ok", ok}, {"status", summary}, {"snapshotPath", snap}});
         if (host_.emitEvent) {
             host_.emitEvent({
                 {"ev", "toolDone"}, {"id", toolId}, {"name", name}, {"file", file},
@@ -1110,6 +1107,17 @@ json AISession::executeTool(const std::string& toolId, const std::string& name, 
 
 void AISession::workerTurn(std::string userText, std::string model, std::string effort, bool showThinking) {
     size_t turnStart = 0;
+    // The page may send the next prompt as soon as it has the event, so the session is free before that.
+    // Never with mu_ held: the event goes through the window's lock, and a project load holds that one
+    // while it asks for our state.
+    const auto finish = [this](json ev) {
+        busy_.store(false);
+        if (host_.emitEvent) host_.emitEvent(ev);
+    };
+    const auto rollBack = [&]() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (turnIsCurrentLocked() && messages_.size() > turnStart) messages_.resize(turnStart);
+    };
     if (host_.forgetReads) host_.forgetReads();  // long patches aren't kept from turn to turn
     struct KeyGuard {
         std::string key;
@@ -1121,15 +1129,12 @@ void AISession::workerTurn(std::string userText, std::string model, std::string 
         keyGuard.key = loadApiKey(gem);
         const std::string& apiKey = keyGuard.key;
         if (apiKey.empty()) {
-            if (host_.emitEvent) {
-                host_.emitEvent({
-                    {"ev", "error"},
-                    {"message", gem ? "No Gemini API key saved yet — open Settings to add your Google AI Studio key (AIza…)"
-                                    : "No Anthropic API key saved yet — open Settings to add your Claude key (sk-ant-…)"},
-                    {"needsKey", true}
-                });
-            }
-            busy_.store(false);
+            finish({
+                {"ev", "error"},
+                {"message", gem ? "No Gemini API key saved yet — open Settings to add your Google AI Studio key (AIza…)"
+                                : "No Anthropic API key saved yet — open Settings to add your Claude key (sk-ant-…)"},
+                {"needsKey", true}
+            });
             return;
         }
 
@@ -1137,10 +1142,7 @@ void AISession::workerTurn(std::string userText, std::string model, std::string 
             std::lock_guard<std::mutex> lk(mu_);
             turnStart = messages_.size();
             // Store only clean user text in history; live <context> is injected fresh per API request
-            messages_.push_back({
-                {"role", "user"},
-                {"content", userText}
-            });
+            if (turnIsCurrentLocked()) messages_.push_back({{"role", "user"}, {"content", userText}});
         }
 
         if (host_.emitEvent) host_.emitEvent({{"ev", "turnStart"}});
@@ -1162,17 +1164,15 @@ void AISession::workerTurn(std::string userText, std::string model, std::string 
 
             if (cancelToken_.isCancelled()) break;
             if (!ok) {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (messages_.size() > turnStart) messages_.resize(turnStart);
-                if (host_.emitEvent) host_.emitEvent({{"ev", "error"}, {"message", err}, {"needsKey", needsKey}});
-                busy_.store(false);
+                rollBack();
+                finish({{"ev", "error"}, {"message", err}, {"needsKey", needsKey}});
                 return;
             }
 
             lastStop = stopReason;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                messages_.push_back({{"role", "assistant"}, {"content", blocks}});
+                if (turnIsCurrentLocked()) messages_.push_back({{"role", "assistant"}, {"content", blocks}});
             }
 
             if (stopReason == "tool_use") {
@@ -1193,32 +1193,28 @@ void AISession::workerTurn(std::string userText, std::string model, std::string 
                 }
                 if (cancelToken_.isCancelled()) break;
                 std::lock_guard<std::mutex> lk(mu_);
-                messages_.push_back({{"role", "user"}, {"content", toolResults}});
+                if (turnIsCurrentLocked()) messages_.push_back({{"role", "user"}, {"content", toolResults}});
                 continue;
             }
             break;
         }
 
         bool stopped = cancelToken_.isCancelled();
+        // An answer cut off at the limit can end in a tool call without its result, which the next
+        // request would be refused for.
+        if (stopped || lastStop == "max_tokens") rollBack();
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stopped && messages_.size() > turnStart) {
-                messages_.resize(turnStart);
-            }
-            persistLocked();
+            if (turnIsCurrentLocked()) persistLocked();
         }
-
-        if (host_.emitEvent) host_.emitEvent({{"ev", "turnEnd"}, {"stopped", stopped}, {"stopReason", lastStop}});
+        finish({{"ev", "turnEnd"}, {"stopped", stopped}, {"stopReason", lastStop}});
     } catch (const std::exception& ex) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (messages_.size() > turnStart) messages_.resize(turnStart);
-        if (host_.emitEvent) host_.emitEvent({{"ev", "error"}, {"message", std::string("AI session error: ") + ex.what()}, {"needsKey", false}});
+        rollBack();
+        finish({{"ev", "error"}, {"message", std::string("AI session error: ") + ex.what()}, {"needsKey", false}});
     } catch (...) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (messages_.size() > turnStart) messages_.resize(turnStart);
-        if (host_.emitEvent) host_.emitEvent({{"ev", "error"}, {"message", "unexpected AI session error"}, {"needsKey", false}});
+        rollBack();
+        finish({{"ev", "error"}, {"message", "unexpected AI session error"}, {"needsKey", false}});
     }
-    busy_.store(false);
 }
 
 } // namespace up

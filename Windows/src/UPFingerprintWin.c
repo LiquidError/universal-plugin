@@ -75,8 +75,9 @@ static int walk(const char *root, const char *rel, int depth, PathList *out) {
         }
         if (name[0] == '.') continue; // ., .., and hidden dotfiles
         if (!rel[0] && (!strcmp(name, "name.txt") || !strcmp(name, "origin.txt"))) continue;
-        // Skip symlinks / reparse points (matches lstat S_ISDIR / S_ISREG)
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        // Skip symlinks and junctions (matches lstat S_ISDIR / S_ISREG). Files in a OneDrive folder are
+        // reparse points too, and count.
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd.dwReserved0)) continue;
 
         size_t rpLen = strlen(rel) + strlen(name) + 4;
         char *relPath = (char *)malloc(rpLen);

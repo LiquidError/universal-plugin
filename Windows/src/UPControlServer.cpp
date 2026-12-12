@@ -6,6 +6,7 @@
 #endif
 
 #include "UPControlServer.h"
+#include "UPFileSyncWin.h"
 #include "UPWinUtils.h"
 
 #include <winsock2.h>
@@ -15,7 +16,6 @@
 #pragma comment(lib, "ws2_32.lib")
 
 #include <filesystem>
-#include <fstream>
 #include <sstream>
 #include <vector>
 
@@ -26,6 +26,7 @@ namespace up {
 
 static constexpr size_t kMaxHttpHeaderBytes = 16 * 1024;
 static constexpr size_t kMaxHttpBodyBytes = 4 * 1024 * 1024;
+static constexpr ULONGLONG kRequestMs = 5000;  // for a whole request to arrive, however slowly it is sent
 
 static bool constantTimeEquals(const std::string& a, const std::string& b) {
     if (a.size() != b.size() || a.empty()) return false;
@@ -85,11 +86,9 @@ void ControlServer::unregisterTarget(const std::string& id) {
     }
 }
 
-void ControlServer::writePortFile(uint16_t port, const std::string& token) {
+bool ControlServer::writePortFile(uint16_t port, const std::string& token) {
     fs::path dir = localAppDataDir();
-    if (dir.empty()) return;
-    std::error_code ec;
-    fs::create_directories(dir, ec);
+    if (dir.empty()) return false;
     fs::path f = dir / ("server-" + std::to_string(GetCurrentProcessId()) + ".json");
     json j = {
         {"pid", GetCurrentProcessId()},
@@ -97,14 +96,7 @@ void ControlServer::writePortFile(uint16_t port, const std::string& token) {
         {"port", port},
         {"token", token}
     };
-    fs::path tmp = f;
-    tmp += L".tmp";
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) return;
-        ofs << j.dump();
-    }
-    MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    return FileSyncWin::writeTextFile(f, j.dump());
 }
 
 void ControlServer::removePortFile() {
@@ -147,22 +139,22 @@ void ControlServer::startLocked(std::unique_lock<std::mutex>& lk) {
         return;
     }
 
+    // Nobody can find or use the server without the file. The next plug-in added tries again.
+    if (!writePortFile(boundPort, token)) {
+        closesocket(s);
+        return;
+    }
+
     authToken_ = token;
-    listenSock_ = static_cast<uintptr_t>(s);
     port_.store(boundPort);
     running_.store(true);
-    writePortFile(boundPort, token);
-    thread_ = std::thread([this]() { serverLoop(); });
+    thread_ = std::thread([this, s]() { serverLoop(static_cast<uintptr_t>(s)); });
     (void)lk;
 }
 
 void ControlServer::stopLocked(std::unique_lock<std::mutex>& lk) {
     transitioning_ = true;
     running_.store(false);
-    if (listenSock_ != static_cast<uintptr_t>(~0ULL)) {
-        closesocket(static_cast<SOCKET>(listenSock_));
-        listenSock_ = static_cast<uintptr_t>(~0ULL);
-    }
     std::thread toJoin = std::move(thread_);
     lk.unlock();
     if (toJoin.joinable()) toJoin.join();
@@ -174,20 +166,31 @@ void ControlServer::stopLocked(std::unique_lock<std::mutex>& lk) {
     cv_.notify_all();
 }
 
-void ControlServer::serverLoop() {
+// Waits for something to read or accept, no longer than 100 ms, so a stop is never held up by a client.
+static bool readable(SOCKET s) {
+    fd_set ready;
+    FD_ZERO(&ready);
+    FD_SET(s, &ready);
+    timeval wait{0, 100 * 1000};
+    const int n = select(0, &ready, nullptr, nullptr, &wait);
+    if (n == SOCKET_ERROR) Sleep(100);
+    return n > 0;
+}
+
+void ControlServer::serverLoop(uintptr_t listenSock) {
+    const SOCKET ls = static_cast<SOCKET>(listenSock);
+    // Not blocking, as a client can be gone between select() and accept().
+    u_long nonBlocking = 1, blocking = 0;
+    ioctlsocket(ls, FIONBIO, &nonBlocking);
     while (running_.load()) {
-        SOCKET ls = static_cast<SOCKET>(listenSock_);
-        if (ls == INVALID_SOCKET) break;
-        sockaddr_in cli{};
-        int cliLen = sizeof(cli);
-        SOCKET c = accept(ls, reinterpret_cast<sockaddr*>(&cli), &cliLen);
-        if (c == INVALID_SOCKET) {
-            if (!running_.load()) break;
-            continue;
-        }
-        handleClient(static_cast<uintptr_t>(c));
+        if (!readable(ls)) continue;
+        SOCKET c = accept(ls, nullptr, nullptr);
+        if (c == INVALID_SOCKET) continue;
+        ioctlsocket(c, FIONBIO, &blocking);
+        try { handleClient(static_cast<uintptr_t>(c)); } catch (...) {}  // nothing a client sends may end the DAW
         closesocket(c);
     }
+    closesocket(ls);
 }
 
 static void sendHttp(SOCKET c, int code, const char* statusText, const std::string& body) {
@@ -324,7 +327,7 @@ bool ControlServer::validateSecurityHeaders(const HttpRequest& req, uint16_t por
 void ControlServer::handleClient(uintptr_t sock) {
     SOCKET c = static_cast<SOCKET>(sock);
     DWORD timeoutMs = 4000;
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+    const ULONGLONG deadline = GetTickCount64() + kRequestMs;
     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
     std::string raw;
@@ -333,6 +336,8 @@ void ControlServer::handleClient(uintptr_t sock) {
     size_t expectedBody = 0;
 
     while (raw.size() <= kMaxHttpHeaderBytes + kMaxHttpBodyBytes) {
+        if (!running_.load() || GetTickCount64() >= deadline) break;
+        if (!readable(c)) continue;
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         raw.append(buf, n);

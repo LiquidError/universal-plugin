@@ -81,7 +81,6 @@ def http_json(
 
 def discover_servers() -> List[Dict[str, Any]]:
     candidates: List[Tuple[int, str]] = []
-    seen_ports = set()
     d = local_app_data_dir()
     if d.exists():
         for f in d.glob("server-*.json"):
@@ -89,16 +88,24 @@ def discover_servers() -> List[Dict[str, Any]]:
                 info = json.loads(f.read_text(encoding="utf-8"))
                 p = int(info.get("port", 0))
                 tok = str(info.get("token", ""))
-                if PORT_MIN <= p <= PORT_MAX and tok and p not in seen_ports:
-                    seen_ports.add(p)
+                if PORT_MIN <= p <= PORT_MAX and tok:
                     candidates.append((p, tok))
             except Exception:
                 pass
 
+    # A DAW that crashed leaves its file behind, and another can have the port by now. Only the one that
+    # answers to its token is live.
     live = []
+    seen_ports = set()
     for p, tok in candidates:
+        if p in seen_ports:
+            continue
         status, body = http_json(p, "/health", tok, timeout=0.4)
+        if status == 0:  # nothing answers there, whatever the token
+            seen_ports.add(p)
+            continue
         if status == 200 and isinstance(body, dict) and body.get("ok"):
+            seen_ports.add(p)
             live.append({"port": p, "token": tok, "pid": body.get("pid")})
     return live
 
@@ -155,7 +162,7 @@ TOOLS = [
     },
     {
         "name": "set_patch",
-        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet: call get_state for the result. Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -169,7 +176,7 @@ TOOLS = [
     },
     {
         "name": "edit_patch",
-        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors.",
+        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet: call get_state for the result.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -182,7 +189,7 @@ TOOLS = [
     },
     {
         "name": "set_library",
-        "description": "Replace library.js of the instance's current editable library and restart the audio context. Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet: call get_state for the result. Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -352,7 +359,18 @@ TOOLS = [
 ]
 
 
+def missing_args(name: str, args: Dict[str, Any]) -> List[str]:
+    """Required arguments that weren't given. An empty string or a zero counts as given."""
+    for tool in TOOLS:
+        if tool["name"] == name:
+            return [k for k in tool["inputSchema"].get("required", []) if args.get(k) is None]
+    return []
+
+
 def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    missing = missing_args(name, args)
+    if missing:
+        return {"ok": False, "error": f"{name} needs {', '.join(missing)}"}
     if name == "list_instances":
         cleaned = [{k: v for k, v in i.items() if k != "_token"} for i in all_instances()]
         return {"instances": cleaned}

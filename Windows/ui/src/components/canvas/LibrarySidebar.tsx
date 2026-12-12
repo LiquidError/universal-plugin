@@ -11,6 +11,7 @@ import {
 import {
   deleteSavedCanvasPreset,
   loadCanvasPreset,
+  LIBRARY_FULL,
   saveCurrentCanvasPreset,
   useCanvasLibrary,
 } from "../../canvas/canvasStore";
@@ -69,6 +70,7 @@ export function LibrarySidebar({
   const presets = useCanvasLibrary();
   const [saveName, setSaveName] = useState("");
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [sampleQuery, setSampleQuery] = useState("");
   const [sampleCat, setSampleCat] = useState<SampleFilterId>("all");
   const [hideLocked, setHideLocked] = useState(true);
@@ -107,7 +109,9 @@ export function LibrarySidebar({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    saveCurrentCanvasPreset(saveName || `My Canvas ${userSaved.length + 1}`);
+    const saved = saveCurrentCanvasPreset(saveName || `My Canvas ${userSaved.length + 1}`);
+    setSaveError(saved ? "" : LIBRARY_FULL);
+    if (!saved) return;
     setSaveName("");
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 1800);
@@ -167,6 +171,11 @@ export function LibrarySidebar({
               <span>{savedNotice ? "Saved" : "Save"}</span>
             </button>
           </form>
+          {saveError && (
+            <div className="csample-status error" role="alert">
+              <span>{saveError}</span>
+            </div>
+          )}
 
           <div className="canvas-palette-scroll">
             <div className="palette-group">

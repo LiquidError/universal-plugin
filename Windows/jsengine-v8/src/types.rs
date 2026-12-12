@@ -28,9 +28,18 @@ pub const JSE_MIDI_QUEUE: usize = 64;
 pub const JSE_LIMIT_COMPILE: f64 = 5.0;
 pub const JSE_LIMIT_BLOCK: f64 = 0.25;
 pub const JSE_V8_MAX_HEAP_BYTES: usize = 256 * 1024 * 1024;
+// Room above that for what is under way when the heap fills up: V8 aborts if one array (up to 1 GB,
+// twice while it grows) doesn't fit.
+pub const JSE_V8_HEAP_ROOM: usize = 4 * 1024 * 1024 * 1024;
+// Typed arrays live outside V8's heap: their own limit, per context.
+pub const JSE_MAX_ARRAY_BYTES: usize = 1024 * 1024 * 1024;
 
 pub const JSE_WRAP_PREFIX: &str = "(function(){__rt.begin();";
 pub const JSE_WRAP_SUFFIX: &str = "\n;return __rt.collect({init:typeof init==='function'?init:undefined,process:typeof process==='function'?process:undefined,processBlock:typeof processBlock==='function'?processBlock:undefined,onMidi:typeof onMidi==='function'?onMidi:undefined,reset:typeof reset==='function'?reset:undefined});})()";
+
+// Evaluated before a save compiles: a function that puts the running version back if the save fails,
+// or null when the runtime has no keep().
+pub const JSE_KEEP: &str = "typeof __rt.keep==='function'?__rt.keep():null";
 
 pub const FALLBACK_RUNTIME: &str = concat!(
     "var state = {};",
@@ -87,24 +96,19 @@ pub struct JSEMediaWrite {
 }
 
 pub fn write_cstr_buf(dst: &mut [c_char], s: &str) {
-    if dst.is_empty() {
-        return;
-    }
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(dst.len() - 1);
-    for i in 0..n {
-        dst[i] = bytes[i] as c_char;
-    }
-    dst[n] = 0;
+    unsafe { write_cstr_ptr(dst.as_mut_ptr(), dst.len(), s) }
 }
 
 pub unsafe fn write_cstr_ptr(dst: *mut c_char, cap: usize, s: &str) {
     if dst.is_null() || cap == 0 {
         return;
     }
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(cap - 1);
-    ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, dst, n);
+    // Cut after a whole character: what reads these expects UTF-8.
+    let mut n = s.len().min(cap - 1);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, dst, n);
     *dst.add(n) = 0;
 }
 

@@ -1,29 +1,28 @@
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <vector>
 
 namespace up {
 
-// Thread-safe cancellation handle that immediately closes the active WinHTTP request
-// so blocking WinHttpSendRequest/WinHttpReadData unblocks in milliseconds.
+// Stops a request from another thread. cancel() only signals: the request's own thread closes its handles,
+// so no handle is closed while WinHTTP is using it.
 class HttpCancelToken {
 public:
+    HttpCancelToken();
+    ~HttpCancelToken();
+    HttpCancelToken(const HttpCancelToken&) = delete;
+    HttpCancelToken& operator=(const HttpCancelToken&) = delete;
+
     void reset();
     void cancel();
-    bool isCancelled() const { return cancelled_.load(std::memory_order_acquire); }
-
-    void attachHandle(void* hRequest);
-    void detachHandle();
+    bool isCancelled() const;
+    void* event() const { return event_; }  // signalled from cancel() until reset()
 
 private:
-    std::atomic<bool> cancelled_{false};
-    std::mutex mu_;
-    void* activeRequest_ = nullptr;
+    void* event_;
 };
 
 struct HttpSSEResult {
@@ -33,7 +32,8 @@ struct HttpSSEResult {
     std::string transportError;
 };
 
-// Performs an HTTPS POST and streams `data:` SSE payloads to `onData`.
+// Performs an HTTPS POST and streams `data:` SSE payloads to `onData`, on the calling thread. Returns
+// within moments of cancel(), whatever the request is waiting for.
 // Caps line/error buffers at 4 MB and surfaces mid-stream transport failures.
 HttpSSEResult winHttpPostSSE(
     const std::wstring& host,
@@ -41,6 +41,8 @@ HttpSSEResult winHttpPostSSE(
     const std::vector<std::wstring>& headers,
     const std::string& body,
     HttpCancelToken& cancelToken,
-    const std::function<void(const std::string& sseDataLine)>& onData);
+    const std::function<void(const std::string& sseDataLine)>& onData,
+    uint16_t port = 443,
+    bool secure = true);  // false only for the tests' local server
 
 } // namespace up

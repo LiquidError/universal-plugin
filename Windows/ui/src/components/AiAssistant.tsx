@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { clearChat, type ChatState } from "../bridge";
-import { saveCurrentCanvasPreset } from "../canvas/canvasStore";
+import { LIBRARY_FULL, saveCurrentCanvasPreset } from "../canvas/canvasStore";
 import { AgentComposer } from "./AgentComposer";
 
 interface AiAssistantProps {
@@ -27,6 +27,7 @@ export function AiAssistant({
   const [savingOpen, setSavingOpen] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [savedToast, setSavedToast] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -45,7 +46,9 @@ export function AiAssistant({
 
   const handleSaveToLibrary = (e: React.FormEvent) => {
     e.preventDefault();
-    saveCurrentCanvasPreset(presetName.trim());
+    const saved = saveCurrentCanvasPreset(presetName.trim());
+    setSaveError(saved ? "" : LIBRARY_FULL);
+    if (!saved) return;
     setPresetName("");
     setSavingOpen(false);
     setSavedToast(true);
@@ -88,6 +91,11 @@ export function AiAssistant({
                 <button type="submit" className="ai-clear-btn accent">
                   Save
                 </button>
+                {saveError && (
+                  <div className="csample-status error" role="alert">
+                    <span>{saveError}</span>
+                  </div>
+                )}
                 <button
                   type="button"
                   className="ai-clear-btn"

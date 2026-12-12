@@ -28,8 +28,8 @@ Get-FileIfMissing `
     -OutPath (Join-Path $includeDir "json.hpp") `
     -Label "nlohmann/json v3.11.3"
 
-# dr_libs pinned to a known-good master revision for dr_wav, dr_flac, dr_mp3
-$drBase = "https://raw.githubusercontent.com/mackron/dr_libs/master"
+# dr_libs at one commit, so every build compiles the same code
+$drBase = "https://raw.githubusercontent.com/mackron/dr_libs/dfbebc36e7a17a0f9511798c1bd77d96f0e74413"
 Get-FileIfMissing -Url "$drBase/dr_wav.h"  -OutPath (Join-Path $includeDir "dr_wav.h")  -Label "dr_wav.h"
 Get-FileIfMissing -Url "$drBase/dr_flac.h" -OutPath (Join-Path $includeDir "dr_flac.h") -Label "dr_flac.h"
 Get-FileIfMissing -Url "$drBase/dr_mp3.h"  -OutPath (Join-Path $includeDir "dr_mp3.h")  -Label "dr_mp3.h"
@@ -48,8 +48,10 @@ if ((-not $Force) -and (Test-Path $wv2Lib)) {
 }
 
 # 3. Steinberg VST3 SDK v3.8.1_build_84 (MIT licensed)
-$vst3Cmake = Join-Path $vst3Dir "CMakeLists.txt"
-if ((-not $Force) -and (Test-Path $vst3Cmake)) {
+# All of the parts the build uses: a fetch that was cut off leaves some of them out.
+$vst3Parts = "CMakeLists.txt", "base\source", "cmake\modules", "pluginterfaces\vst", "public.sdk\source"
+$vst3Missing = $vst3Parts | Where-Object { -not (Test-Path (Join-Path $vst3Dir $_)) }
+if ((-not $Force) -and (-not $vst3Missing)) {
     Write-Host "  [OK ] Steinberg VST3 SDK v3.8.1_build_84 (already present)"
 } else {
     Write-Host "  [GET] Steinberg VST3 SDK v3.8.1_build_84"

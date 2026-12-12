@@ -8,14 +8,19 @@
 
 #include "JSEngine.h"
 #include "UPFileSyncWin.h"
+#include "UPMidiBlock.h"
 #include "UPUnsavedEdits.h"
 #include "UPControlServer.h"
 #include "UPAISession.h"
 
 #include <atomic>
+#include <thread>
+#include <deque>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +48,7 @@ public:
     virtual void onLibraryFilesChanged() = 0;
     virtual void onMediaFilesChanged() = 0;
     virtual void onMediaFileModified(const std::string& name) = 0;
+    virtual void onMediaDecoded(const std::string& name, const std::string& err) = 0;
     virtual void onParamDeclsChanged() = 0;
     virtual void onHostLog(const std::string& line) = 0;
     virtual void onChatEvent(const nlohmann::json& ev) = 0;
@@ -54,6 +60,8 @@ struct SavePatchOptions {
     bool resetParams = false;
     bool writeIfLinked = true;
     bool stampLibrary = false;
+    // An agent: nothing is saved if the user has typed something it hasn't read.
+    std::optional<UnsavedEdits::Reader> writer;
 };
 
 // Stable VST3 component UIDs for the 3 Universal Plug-In variants
@@ -136,11 +144,13 @@ public:
     // Whether the code came with the plug-in, unchanged: what a new instance starts with, or an
     // example. Nothing of the user's is lost when another patch takes its place.
     bool isShippedPatch(const std::string& code) const;
+    // Returns what went wrong, or "". With a syntax error the code is saved all the same. If the linked
+    // file can't be written nothing is saved, and the code is kept as edits that aren't saved.
     std::string savePatchCode(const std::string& code, const SavePatchOptions& opts = {});
     // Before another patch takes the place of one the user made: `current` is that patch as the page
     // holds it, kept in a file and unlinked. False, with the reason, if it must not be replaced.
     bool setPatchAside(const std::string& current, std::string& err);
-    std::string saveLibraryCode(const std::string& code, bool reload);
+    std::string saveLibraryCode(const std::string& code, bool reload, std::optional<UnsavedEdits::Reader> writer = {});
     void switchToSourceCode(const std::string& code);
     std::string newPatchSource(const std::string& name, const std::string& kind) const;
     std::string initialSource() const;  // what a new instance starts with
@@ -179,6 +189,7 @@ public:
     static void saveSampleFolderPref(const std::string& folder);
 
     // Media helpers for UI realm + real-time sample audition through DAW audio out
+    // null while the sample is being decoded: onMediaDecoded() tells when to ask again.
     nlohmann::json mediaDataForUI(const std::string& name);
     bool writeMediaFromBase64(const std::string& name, const std::vector<std::string>& b64Channels, double sr);
     void cacheAndDeliverMedia(const std::string& name, const MediaBuffer& mb);
@@ -197,9 +208,16 @@ private:
     void setupAISession();
     void updateScalesFromDecls();
     void invalidateAndRedeliverMedia(const std::string& name);
+    void queueMediaDecodeLocked(const std::string& name, bool changed = false);  // with mediaMu_ held
+    void stopMediaWorker();
+    void mediaWorkerLoop();
     void processIncomingEvents(Steinberg::Vst::ProcessData& data, uint32_t scaleSlot);
     void processAudioChunks(Steinberg::Vst::ProcessData& data, uint32_t totalFrames);
-    nlohmann::json waitForCompileResult(int waitMs, bool forLibrary);
+    uint64_t statusMark();  // before a save, for waitForCompileResult() to tell its status from older ones
+    nlohmann::json waitForCompileResult(uint64_t mark, int waitMs, bool forLibrary);
+    void startMaintenanceTimer();
+    void stopMaintenanceTimer();
+    static void onMaintenanceTimer(uintptr_t id);
     void notifyObserver(const std::function<void(IPluginViewObserver*)>& fn);
     void setSourceLocked(const std::string& code);  // with stateMu_ held
     void noteRead(UnsavedEdits::Reader who, bool library, const std::string& code);
@@ -229,6 +247,9 @@ private:
     std::atomic<uint64_t> lastRenderTickMs_{0};
     std::atomic<uint64_t> declsGen_{0};
     std::atomic<uint64_t> statusSeq_{0};
+    std::atomic<bool> closing_{false};
+    uintptr_t maintenanceTimer_ = 0;
+    MidiBlock midiBlock_;  // audio thread
 
     mutable std::mutex stateMu_;
     std::string sourceCode_;
@@ -246,6 +267,12 @@ private:
     std::mutex mediaMu_;
     std::unordered_map<std::string, MediaBuffer> mediaCache_;
     std::vector<std::string> mediaRequested_;
+    // Samples are decoded on a thread of their own: a long one takes seconds, and the DAW's window would stop.
+    std::thread mediaWorker_;
+    std::condition_variable mediaJobsCv_;
+    std::deque<std::string> mediaJobs_;  // these three with mediaMu_ held
+    std::string mediaDecoding_;
+    bool mediaStop_ = false;
 
     struct PreviewClip {
         std::vector<float> left;

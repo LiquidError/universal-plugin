@@ -1,10 +1,13 @@
 // V8 platform initialization, generation-tokenized watchdog thread (TOCTOU-free),
 // and shared TryCatch/script helpers.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::types::{JSE_LIMIT_BLOCK, JSE_MAX_ARRAY_BYTES, JSE_V8_HEAP_ROOM, JSE_V8_MAX_HEAP_BYTES};
 
 static V8_INIT: Once = Once::new();
 static START_TIME: Once = Once::new();
@@ -12,6 +15,9 @@ static mut EPOCH: Option<Instant> = None;
 
 pub fn ensure_v8_initialized() {
     V8_INIT.call_once(|| {
+        // This pass also drops a loop's interrupt check when a short loop inlined into it has none
+        // (seen with `for (;;) new Array(1000).fill(1.5)`): nothing can stop that loop any more.
+        v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
@@ -42,6 +48,9 @@ pub struct WatchdogShared {
     deadline_ns: AtomicU64,
     fired_gen: AtomicU64,
     handle: Mutex<Option<v8::IsolateHandle>>,
+    /// Set when the script filled the heap: V8's original limit, to go back to. While it stays set
+    /// (what the script left behind can't be freed) the context has to go.
+    pub heap_full: AtomicUsize,
 }
 
 impl WatchdogShared {
@@ -53,6 +62,7 @@ impl WatchdogShared {
             deadline_ns: AtomicU64::new(0),
             fired_gen: AtomicU64::new(0),
             handle: Mutex::new(None),
+            heap_full: AtomicUsize::new(0),
         })
     }
 
@@ -86,6 +96,64 @@ impl WatchdogShared {
             *guard = h;
         }
     }
+}
+
+/// V8 is about to run out of heap, which would end the process: stop the script instead, with room
+/// to allocate until it gets there. Called by V8 on the worker thread, with the engine's WatchdogShared.
+pub unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
+    let shared = &*(data as *const WatchdogShared);
+    shared.heap_full.store(initial, Ordering::Relaxed);
+    if let Ok(guard) = shared.handle.lock() {
+        if let Some(ref h) = *guard {
+            h.terminate_execution();
+        }
+    }
+    current + JSE_V8_HEAP_ROOM
+}
+
+/// After the heap filled up and the script was stopped: frees what it left. True if that made enough
+/// room to go on, with the old limit back in place.
+fn relieve_heap(isolate: &mut v8::Isolate, shared: &WatchdogShared) -> bool {
+    isolate.low_memory_notification();
+    let limit = shared.heap_full.load(Ordering::Relaxed);
+    if isolate.get_heap_statistics().used_heap_size() > limit / 4 * 3 {
+        return false;
+    }
+    isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+    isolate.add_near_heap_limit_callback(near_heap_limit, shared as *const _ as *mut c_void);
+    shared.heap_full.store(0, Ordering::Relaxed);
+    true
+}
+
+/// V8's allocator for typed arrays, with a limit: past it V8 collects garbage, tries again, then throws
+/// a RangeError. The handle is the number of bytes in use. Called on any of V8's threads.
+pub fn capped_allocator() -> v8::UniqueRef<v8::Allocator> {
+    unsafe fn take(used: &AtomicUsize, len: usize, get: impl FnOnce() -> *mut c_void) -> *mut c_void {
+        let before = used.fetch_add(len, Ordering::Relaxed);
+        // An array of up to 64 bytes starts inside V8's heap, and V8 aborts if it can't move it out.
+        let fits = len <= 64 || before.checked_add(len).is_some_and(|n| n <= JSE_MAX_ARRAY_BYTES);
+        let p = if fits { get() } else { std::ptr::null_mut() };
+        if p.is_null() {
+            used.fetch_sub(len, Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe extern "C" fn allocate(used: &AtomicUsize, len: usize) -> *mut c_void {
+        take(used, len, || libc::calloc(len, 1))
+    }
+    unsafe extern "C" fn allocate_uninitialized(used: &AtomicUsize, len: usize) -> *mut c_void {
+        take(used, len, || libc::malloc(len))
+    }
+    unsafe extern "C" fn free(used: &AtomicUsize, data: *mut c_void, len: usize) {
+        libc::free(data);
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+    unsafe extern "C" fn drop(used: *const AtomicUsize) {
+        std::mem::drop(Box::from_raw(used as *mut AtomicUsize));
+    }
+    static VTABLE: v8::RustAllocatorVtable<AtomicUsize> =
+        v8::RustAllocatorVtable { allocate, allocate_uninitialized, free, drop };
+    unsafe { v8::new_rust_allocator(Box::into_raw(Box::new(AtomicUsize::new(0))), &VTABLE) }
 }
 
 pub fn spawn_watchdog(shared: Arc<WatchdogShared>) -> JoinHandle<()> {
@@ -165,6 +233,12 @@ pub fn format_trycatch(
         .exception()
         .map(|e| e.to_rust_string_lossy(tc))
         .unwrap_or_default();
+    if msg_str.contains("Array buffer allocation failed") {
+        msg_str.push_str(&format!(
+            " (more than {} MB in typed arrays; Restart empties `state`)",
+            JSE_MAX_ARRAY_BYTES >> 20
+        ));
+    }
 
     if let Some(m) = tc.message() {
         if msg_str.trim().is_empty() {
@@ -227,23 +301,36 @@ where
     let tc = &mut v8::TryCatch::new(scope);
     let res = f(tc);
     let fired = watchdog.disarm(gen);
-    match res {
-        Some(val) => {
-            if tc.is_execution_terminating() {
-                tc.cancel_terminate_execution();
-            }
-            Ok(val)
-        }
-        None => {
-            let term = tc.has_terminated() || fired;
-            if term || tc.is_execution_terminating() {
-                tc.cancel_terminate_execution();
-            }
-            if term {
-                Err(format_watchdog_timeout(phase, suffix, limit))
-            } else {
-                Err(format_trycatch(tc, phase, suffix))
-            }
-        }
+    if watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+        return Err(stop_for_heap(tc, watchdog, phase, suffix));
     }
+    // Fired with a result in hand: the promise jobs V8 runs after the call were stopped.
+    if fired || tc.has_terminated() || tc.is_execution_terminating() {
+        tc.cancel_terminate_execution();
+        return Err(format_watchdog_timeout(phase, suffix, limit));
+    }
+    if let Some(val) = res {
+        return Ok(val);
+    }
+    // The exception's toString() may be the patch's code: it gets a limit of its own.
+    let gen = watchdog.arm(JSE_LIMIT_BLOCK);
+    let msg = format_trycatch(tc, phase, suffix);
+    let fired = watchdog.disarm(gen);
+    if watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+        return Err(stop_for_heap(tc, watchdog, phase, suffix));
+    }
+    if fired {
+        tc.cancel_terminate_execution();
+    }
+    Err(msg)
+}
+
+fn stop_for_heap(isolate: &mut v8::Isolate, watchdog: &WatchdogShared, phase: &str, suffix: Option<&str>) -> String {
+    let suf = if relieve_heap(isolate, watchdog) {
+        suffix.unwrap_or("")
+    } else {
+        " \u{2014} muted until the next save"
+    };
+    isolate.cancel_terminate_execution();
+    format!("{} used more than {} MB of memory and was stopped{}", phase, JSE_V8_MAX_HEAP_BYTES >> 20, suf)
 }

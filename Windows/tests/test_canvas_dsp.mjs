@@ -153,7 +153,7 @@ for (const sec of doc.sections) {
   await esbuild.build({
     stdin: {
       contents: `
-        export { canvasMayReplace, dispatchCanvasCommand, getCanvasDoc, keepPatchInsteadOfCanvas, loadCanvasPreset, replacePatchWithCanvas, setCanvasPlaying, syncCanvasFromIncomingCode, useCanvasReplaceQuestion } from "./Windows/ui/src/canvas/canvasStore.ts";
+        export { bindImportedSampleToCanvas, canvasMayReplace, dispatchCanvasCommand, getCanvasDoc, keepPatchInsteadOfCanvas, loadCanvasPreset, replacePatchWithCanvas, saveCurrentCanvasPreset, setCanvasPlaying, syncCanvasFromIncomingCode, useCanvasReplaceQuestion } from "./Windows/ui/src/canvas/canvasStore.ts";
         export { compileCanvasToDsp } from "./Windows/ui/src/canvas/dspCompiler.ts";
         export { createDefaultCanvasDoc } from "./Windows/ui/src/canvas/canvasModel.ts";
         export { loadPatch, loadReplacesOwnPatch } from "./Windows/ui/src/patchLoad.ts";
@@ -178,7 +178,7 @@ for (const sec of doc.sections) {
               export const isEngineAlive = () => globalThis.__engineAlive !== false;
               export const loadedPatch = () => globalThis.__patch;
               export const savePatch = (code) => { globalThis.__saves++; globalThis.__patch.code = code; };
-              export const replacePatch = (code) => { globalThis.__replaced.push(globalThis.__patch.code); globalThis.__patch.code = code; };
+              export const replacePatch = (code) => { globalThis.__replaced.push(globalThis.__patch.code); globalThis.__patch.code = code; return Promise.resolve(globalThis.__accepts !== false); };
               export const loadExample = (name) => globalThis.__loads.push(["example", name]);
               export const linkPatch = (name) => globalThis.__loads.push(["file", name]);
               export const keepPatchThenLoad = (load) => globalThis.__loads.push(["keep first", load.type, load.name]);
@@ -429,6 +429,26 @@ const isSteps = (x, want) => {
   const peak = (velocity) => render(quiet, { args: ["--midi", `0:903c${velocity}`] }).reduce((m, v) => Math.max(m, Math.abs(v)), 0);
   check(peak("7f") < 0.35 && peak("7f") > 0.1 && peak("20") < 0.7 * peak("7f"), "midi-notes-follow-velocity");
 
+  // Deleting one of two echoes: the other keeps what it holds, though it is the first one now.
+  const echoes = (more) => canvas([section("s", [grid({ hat: steps(0) }), ...more, ["e2", "echo", { space: 90, division: "1/4" }], OUT],
+    [...more.map(([id]) => `${id}.out > out.main1`), "grid.audio > e2.inA", "e2.out > out.main1"])]);
+  const alone = path.join(outDir, "canvas-graph-alone.js");
+  fs.writeFileSync(alone, compileCanvasToDsp(echoes([]), ""), "utf8");
+  const kept = render(echoes([["e1", "echo", { space: 90, division: "1/4" }]]), { cycles: 1, args: ["--swap-at", `24:${alone}`] });
+  check(same(kept, render(echoes([]), { cycles: 1 })) && loud(kept, 4 * STEP, 5 * STEP) > 0.003, "a-block-keeps-its-sound-when-another-is-deleted");
+
+  // The same with a section before the one that plays, which has an echo with the same key.
+  const idle = section("idle", [grid({ hat: steps(0) }), ["x", "echo", { space: 90, division: "1/4" }], OUT], ["grid.audio > x.inA", "x.out > out.main1"]);
+  const behind = (d) => ({ ...d, sections: [idle, ...d.sections], activeTabId: "s", selectedSectionId: "s" });
+  fs.writeFileSync(alone, compileCanvasToDsp(behind(echoes([])), ""), "utf8");
+  const keptBehind = render(behind(echoes([["e1", "echo", { space: 90, division: "1/4" }]])), { cycles: 1, args: ["--swap-at", `24:${alone}`] });
+  check(same(keptBehind, render(behind(echoes([])), { cycles: 1 })) && loud(keptBehind, 4 * STEP, 5 * STEP) > 0.003, "the-section-that-plays-gets-its-sound-first");
+
+  // A canvas that has been playing since before blocks had owners: its state has none.
+  const older = path.join(outDir, "canvas-graph-older.js");
+  fs.writeFileSync(older, compileCanvasToDsp(echoes([]), "").replace("function init() {", "function init() {\n  delete state.owners;"), "utf8");
+  check(same(render(echoes([]), { cycles: 1 }), render(echoes([]), { cycles: 1, args: ["--swap-at", `24:${older}`] })), "a-canvas-from-an-earlier-version-plays-on");
+
   // Saving in the middle of a step neither repeats nor drops a hit
   const steady = canvas([section("s", [grid({ hat: every(1), swing: 30, kick: every(4) }), bass, ["e", "echo", { space: 60, division: "1/8d" }], OUT],
     ["grid.pulse > bass.pulse", "grid.audio > e.inA", "bass.audio > e.inA", "e.out > out.main1"])]);
@@ -640,6 +660,23 @@ const isSteps = (x, want) => {
   const cards = store.getCanvasDoc().sections[1].nodes;
   check(cards.length === 10 && cards.every((a, i) => cards.every((b, j) => i >= j || a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + 220 <= b.y || b.y + 220 <= a.y)), "new-blocks-do-not-cover-others");
 
+  // A sample goes to the card that asked for it, also when another section is open by then.
+  const smp = (id) => [id, "sample", { file: "" }];
+  load(canvas([section("a", [smp("one"), OUT], []), section("b", [smp("two"), OUT], [])], { activeTabId: "b", selectedSectionId: "b" }));
+  const filesOf = () => store.getCanvasDoc().sections.map((s) => s.nodes.filter((n) => n.type === "sample").map((n) => n.params.file)).join("|");
+  store.bindImportedSampleToCanvas("kick.wav", "one", 1);
+  check(filesOf() === "kick.wav|", "a-sample-goes-to-the-card-that-asked");
+  store.bindImportedSampleToCanvas("snare.wav", "gone", 1);
+  check(filesOf() === "kick.wav|", "a-sample-for-a-deleted-card-goes-nowhere");
+  store.bindImportedSampleToCanvas("hat.wav", undefined, 1);
+  check(filesOf() === "kick.wav|hat.wav", "a-sample-nobody-asked-for-goes-to-the-open-section");
+
+  // The Library says so when there is no room.
+  globalThis.window.localStorage = { getItem: () => null, setItem: () => { throw new Error("full"); } };
+  check(store.saveCurrentCanvasPreset("x") === null && !run("savePreset", { name: "x" }).ok, "a-full-library-is-an-error");
+  globalThis.window.localStorage.setItem = () => {};
+  check(run("savePreset", { name: "x" }).ok, "a-library-with-room-saves");
+
   // The quick action makes the pattern two cycles long, and the grid keeps both.
   load(canvas([section("s", [grid({ kick: steps(0, 8) }), OUT], ["grid.audio > out.main1"])]));
   run("spark", { kind: "extend" });
@@ -670,6 +707,8 @@ const isSteps = (x, want) => {
   check(may(starter, starter) && may("", ""), "canvas-replaces-an-untouched-starter");
   check(!may(starter + "// mine\n", starter) && !may("// Sine wave v1, but mine\n", starter), "canvas-keeps-an-edited-starter");
   check(!may(starter, ""), "canvas-keeps-a-starter-the-plug-in-protects");
+  const placeholder = "// Universal Studio — Loading Canvas\nfunction process(inputs, outputs) {}\n";
+  check(may(`// @library: default 0123456789ab (Default)\n${placeholder}`, "") && !may(`${placeholder}let mine = 1;\n`, ""), "canvas-replaces-only-the-placeholder-itself");
 
   // A patch that isn't a canvas: an edit shows on the canvas, and reaches the patch only after a yes.
   const mine = "// Mine\nfunction process() {}\n", patch = globalThis.__patch, asks = store.useCanvasReplaceQuestion;
@@ -693,9 +732,29 @@ const isSteps = (x, want) => {
   const refused = run("setPlay", { playing: true });
   check(!refused.ok && /replacePatch/.test(refused.error) && !asks() && patch.code === mine, "the-agent-is-told-to-ask");
   check(/isn't this canvas/.test(run("getCanvas").note ?? "") && patch.code === mine, "the-agent-sees-that-the-canvas-is-not-playing");
-  const agreed = run("setPlay", { playing: true, replacePatch: true });
+  const agreed = await run("setPlay", { playing: true, replacePatch: true });
   check(agreed.ok && globalThis.__replaced.length === 1 && extractCanvasDoc(patch.code)?.playing === true, "the-agent-replaces-the-patch-after-a-yes");
   check(globalThis.__saves === 0, "the-agent-replaces-in-one-message-so-a-refusal-holds");
+
+  // Native couldn't keep a copy: it leaves the patch, and the agent must not hear that it worked.
+  open();
+  globalThis.__accepts = false;
+  const blocksBefore = store.getCanvasDoc().sections[0].nodes.length;
+  const refusal = run("addNode", { type: "drive", replacePatch: true });
+  patch.code = mine;
+  const failed = await refusal;
+  check(!failed.ok && store.getCanvasDoc().sections[0].nodes.length === blocksBefore && !asks(), "a-refused-replacement-fails-and-can-be-tried-again");
+  globalThis.__accepts = true;
+
+  // A command for something that isn't there changes nothing and says so.
+  for (const [action, more] of [["removeSection", { sectionId: "gone" }], ["clearSection", { sectionId: "gone" }], ["tidy", { sectionId: "gone" }],
+    ["selectTab", { tabId: "gone" }], ["addSection", { cloneFromId: "gone" }], ["removeNode", { nodeId: "gone" }], ["spark", { kind: "gone" }],
+    ["setNodeParam", { nodeId: "gone", param: "drive", value: 1 }], ["disconnectWire", { wireId: "gone" }], ["disconnectWire", { nodeId: "gone" }]]) {
+    open();
+    const was = store.getCanvasDoc();
+    const answer = await run(action, { ...more, replacePatch: true });
+    check(!answer.ok && answer.error.includes("gone") && store.getCanvasDoc() === was && globalThis.__replaced.length === 0, `missing-target-${action}-${Object.keys(more)[0]}`);
+  }
 
   open();
   const bad = run("addNode", { type: "nonsense", replacePatch: true });
@@ -842,8 +901,19 @@ const isSteps = (x, want) => {
   check(now().code === "typed" && now().codeDirty, "edits/a-new-page-gets-them-back");
   bridge.setLocalCode("typed more");
   check(last().base === "saved", "edits/they-still-belong-to-the-saved-patch");
-  bridge.replacePatch("canvas");
+  const refusal = bridge.replacePatch("canvas");
   window.__replaceRefused();
+  check((await refusal) === false && now().code === "typed more", "edits/a-refused-replacement-answers-no");
+  bridge.keepPatchThenLoad({ type: "linkPatch", name: "Other.js" }); // its answer comes first
+  const second = bridge.replacePatch("canvas");
+  window.__replaceRefused();
+  check(now().code === "canvas", "edits/each-refusal-undoes-its-own-replacement");
+  window.__replaceRefused();
+  check((await second) === false && now().code === "typed more" && now().codeDirty, "edits/each-replacement-gets-its-own-answer");
+  const agreed = bridge.replacePatch("canvas");
+  window.__replaceAccepted();
+  check((await agreed) === true && now().code === "canvas", "edits/an-accepted-replacement-answers-yes");
+  window.__setCode("saved", false, "typed more");
   bridge.setLocalCode("typed again");
   check(last().base === "saved", "edits/a-refused-replacement-keeps-them");
   bridge.savePatch("typed again");

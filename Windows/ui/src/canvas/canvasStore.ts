@@ -205,10 +205,12 @@ export function syncCanvasFromIncomingCode(code: string) {
   }
 }
 
+/** What new instances held before they started with a synth. */
+const OLD_PLACEHOLDER = bareCode("// Universal Studio — Loading Canvas\nfunction process(inputs, outputs) {}\n");
+
 /** Whether opening the canvas may replace the loaded patch: only while the user hasn't made it theirs. */
 export function canvasMayReplace(code: string, starterCode: string): boolean {
-  // The placeholder is what new instances held before they started with a synth.
-  return !code || code === starterCode || code.includes("Universal Studio — Loading Canvas");
+  return !code || code === starterCode || bareCode(code) === OLD_PLACEHOLDER;
 }
 
 /** Whether the code is a canvas from the Library, with nothing changed but what plays and shows. */
@@ -259,12 +261,25 @@ export function useCanvasReplaceQuestion() {
   );
 }
 
-/** Yes: the canvas, with the change that asked, takes the patch's place. */
-export function replacePatchWithCanvas() {
+/**
+ * Yes: the canvas, with the change that asked, takes the patch's place. Resolves to false when the patch
+ * couldn't be kept in a file: then it stays, and the change is undone.
+ */
+export async function replacePatchWithCanvas(): Promise<boolean> {
+  const before = question?.before ?? doc;
+  const sent = doc;
+  const code = compileCanvasToDsp(doc, libraryStampRef);
   question = null;
-  lastCompiledCode = compileCanvasToDsp(doc, libraryStampRef);
-  replacePatch(lastCompiledCode);
+  lastCompiledCode = code;
+  const answer = replacePatch(code);
   emit();
+  const replaced = await answer;
+  if (!replaced && lastCompiledCode === code) {
+    lastCompiledCode = "";
+    if (doc === sent) doc = { ...before, playing: false };
+    emit();
+  }
+  return replaced;
 }
 
 /** No: the patch stays, and the change that asked is undone. */
@@ -402,15 +417,17 @@ let userPresets: SavedCanvasPreset[] = loadUserPresetsFromStorage();
 let allPresetsCache: SavedCanvasPreset[] = [...userPresets, ...BUILTIN_LIBRARY_PRESETS];
 const presetListeners = new Set<() => void>();
 
-function persistUserPresets(next: SavedCanvasPreset[]) {
+/** False when the storage refuses, such as when it's full. Nothing changes then. */
+function persistUserPresets(next: SavedCanvasPreset[]): boolean {
+  try {
+    window.localStorage.setItem(LIB_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    return false;
+  }
   userPresets = next;
   allPresetsCache = [...userPresets, ...BUILTIN_LIBRARY_PRESETS];
-  try {
-    window.localStorage.setItem(LIB_STORAGE_KEY, JSON.stringify(userPresets));
-  } catch {
-    // ignore quota errors
-  }
   presetListeners.forEach((fn) => fn());
+  return true;
 }
 
 export function useCanvasLibrary(): SavedCanvasPreset[] {
@@ -423,7 +440,10 @@ export function useCanvasLibrary(): SavedCanvasPreset[] {
   );
 }
 
-export function saveCurrentCanvasPreset(name: string, desc = ""): SavedCanvasPreset {
+export const LIBRARY_FULL = "Not saved: the Library is full. Delete a saved canvas and try again.";
+
+/** Null when there is no room for it in the Library. */
+export function saveCurrentCanvasPreset(name: string, desc = ""): SavedCanvasPreset | null {
   const cleanName = name.trim() || `Canvas ${userPresets.length + 1}`;
   const clone = JSON.parse(JSON.stringify(doc)) as CanvasDoc;
   clone.playing = false;
@@ -434,8 +454,7 @@ export function saveCurrentCanvasPreset(name: string, desc = ""): SavedCanvasPre
     createdAt: Date.now(),
     doc: clone,
   };
-  persistUserPresets([preset, ...userPresets]);
-  return preset;
+  return persistUserPresets([preset, ...userPresets]) ? preset : null;
 }
 
 export function deleteSavedCanvasPreset(id: string) {
@@ -1056,13 +1075,15 @@ export function bindImportedSampleToCanvas(
   targetNodeId?: string,
   durationSec?: number
 ) {
-  const sec = getActiveSection();
+  // Another section can be open by now than the one with the card that asked. If that card is gone,
+  // no other card gets the sample.
+  const sec = targetNodeId
+    ? doc.sections.find((s) => s.nodes.some((n) => n.id === targetNodeId && n.type === "sample"))
+    : getActiveSection();
   if (!sec) return;
   const smartMode =
     typeof durationSec === "number" && durationSec > 0 && durationSec < 1.6 ? "beat" : "loop";
-  const target =
-    (targetNodeId && sec.nodes.find((n) => n.id === targetNodeId && n.type === "sample")) ||
-    sec.nodes.find((n) => n.type === "sample");
+  const target = sec.nodes.find((n) => n.type === "sample" && (!targetNodeId || n.id === targetNodeId));
   if (target) {
     mutateSection(
       sec.id,
@@ -1093,8 +1114,8 @@ export function bindImportedSampleToCanvas(
   }
 }
 
-export function applyQuickSpark(kind: "intro" | "rise" | "morph" | "extend" | "sample") {
-  const sec = getActiveSection();
+export function applyQuickSpark(kind: "intro" | "rise" | "morph" | "extend" | "sample", sectionId?: string) {
+  const sec = sectionId ? doc.sections.find((s) => s.id === sectionId) : getActiveSection();
   if (!sec) return;
   if (kind === "intro") {
     mutateSection(
@@ -1214,7 +1235,32 @@ function summarizeCanvasDoc(d: CanvasDoc) {
   };
 }
 
-export function dispatchCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown> {
+const SPARKS = ["intro", "rise", "morph", "extend", "sample"] as const;
+
+/** What a command names that the canvas doesn't have, or "". */
+function missingTarget(cmd: Record<string, unknown>, secId: string): string {
+  const action = String(cmd.action ?? "");
+  const id = (key: string) => (cmd[key] == null ? "" : String(cmd[key]));
+  const has = (list: { id: string }[], key: string) => !id(key) || list.some((x) => x.id === id(key));
+  if (action === "addSection") return has(doc.sections, "cloneFromId") ? "" : `Section not found: ${id("cloneFromId")}`;
+  if (action === "selectTab") {
+    return id("tabId") === SONG_MAP_TAB_ID || has(doc.sections, "tabId") ? "" : `Section not found: ${id("tabId")}`;
+  }
+  const inSection = ["removeSection", "clearSection", "addNode", "removeNode", "setNodeParam", "connect", "disconnectWire", "tidy", "spark"];
+  if (!inSection.includes(action)) return "";
+  const sec = doc.sections.find((s) => s.id === secId);
+  if (!sec) return secId ? `Section not found: ${secId}` : "No active section — call addTemplate or addSection first";
+  if (["removeNode", "setNodeParam", "disconnectWire"].includes(action)) {
+    if (!has(sec.nodes, "nodeId")) return `Node not found in section ${secId}: ${id("nodeId")}`;
+    if (!has(sec.wires, "wireId")) return `Wire not found in section ${secId}: ${id("wireId")}`;
+  }
+  return "";
+}
+
+type CanvasResult = Record<string, unknown>;
+
+/** The result comes later only when a patch has to be replaced: native says whether it was. */
+export function dispatchCanvasCommand(cmd: Record<string, unknown>): CanvasResult | Promise<CanvasResult> {
   // Only the Canvas view follows the loaded patch. From another view, an edit would otherwise put the
   // last canvas shown over the one that is loaded.
   syncCanvasFromIncomingCode(loadedPatch().code);
@@ -1236,13 +1282,20 @@ export function dispatchCanvasCommand(cmd: Record<string, unknown>): Record<stri
   // The edit waits like one made by hand, then replaces the patch in one message. A second message
   // would save the canvas even if native refused the first, and would lose its reset of the knobs.
   const result = runCanvasCommand(cmd);
-  if (result.ok) replacePatchWithCanvas();
-  return result;
+  if (!result.ok) return result;
+  return replacePatchWithCanvas().then((replaced) =>
+    replaced
+      ? result
+      : { ok: false, error: "Nothing changed: the user's patch couldn't be copied to the patches folder, so it is still loaded." }
+  );
 }
 
 function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown> {
   const action = String(cmd.action ?? "");
   const secId = typeof cmd.sectionId === "string" && cmd.sectionId ? cmd.sectionId : (getActiveSection()?.id ?? "");
+
+  const missing = missingTarget(cmd, secId);
+  if (missing) return { ok: false, error: missing };
 
   if (action === "getCanvas") {
     const playing = question && canvasOwnsPatch() ? question.before : doc;
@@ -1272,12 +1325,10 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
     return { ok: true, sectionId: created.id, name: created.name, kind };
   }
   if (action === "removeSection") {
-    if (!secId) return { ok: false, error: "sectionId required" };
     removeCanvasSection(secId);
     return { ok: true, removedSectionId: secId, remaining: doc.sections.length };
   }
   if (action === "clearSection") {
-    if (!secId) return { ok: false, error: "sectionId required" };
     clearSectionBlocks(secId);
     return { ok: true, sectionId: secId };
   }
@@ -1287,7 +1338,6 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
     return { ok: true, activeTabId: doc.activeTabId };
   }
   if (action === "addNode") {
-    if (!secId) return { ok: false, error: "No active section — call addTemplate or addSection first" };
     const rawType = String(cmd.type ?? "bass");
     if (!VALID_ADD_NODES.has(rawType)) {
       return { ok: false, error: `Unknown node type '${rawType}'. Valid: ${Array.from(VALID_ADD_NODES).join(", ")}` };
@@ -1327,14 +1377,14 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
   }
   if (action === "removeNode") {
     const nodeId = String(cmd.nodeId ?? "");
-    if (!secId || !nodeId) return { ok: false, error: "sectionId and nodeId required" };
+    if (!nodeId) return { ok: false, error: "nodeId required" };
     removeNodeAndBridge(secId, nodeId);
     return { ok: true, removedNodeId: nodeId };
   }
   if (action === "setNodeParam") {
     const nodeId = String(cmd.nodeId ?? "");
     const param = String(cmd.param ?? "");
-    if (!secId || !nodeId || !param) return { ok: false, error: "nodeId and param required" };
+    if (!nodeId || !param) return { ok: false, error: "nodeId and param required" };
     let parsedVal: unknown = cmd.value;
     if (typeof parsedVal === "string") {
       const trimmed = parsedVal.trim();
@@ -1371,7 +1421,7 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
     const toPort = typeof cmd.toPort === "string" ? cmd.toPort : "";
     const kind: SocketKind | undefined =
       cmd.kind === "pulse" ? "pulse" : cmd.kind === "audio" ? "audio" : undefined;
-    if (!secId || !fromNode || !toNode) return { ok: false, error: "fromNode and toNode required" };
+    if (!fromNode || !toNode) return { ok: false, error: "fromNode and toNode required" };
     const sec = doc.sections.find((s) => s.id === secId);
     if (!sec) return { ok: false, error: "Section not found" };
     const resolved = resolveWireEndpoints(sec, fromNode, fromPort, toNode, toPort, kind);
@@ -1386,7 +1436,6 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
     };
   }
   if (action === "disconnectWire") {
-    if (!secId) return { ok: false, error: "sectionId required" };
     const wireId = typeof cmd.wireId === "string" ? cmd.wireId : "";
     const nodeId = typeof cmd.nodeId === "string" ? cmd.nodeId : "";
     if (wireId) {
@@ -1400,7 +1449,6 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
     return { ok: false, error: "wireId or nodeId required" };
   }
   if (action === "tidy") {
-    if (!secId) return { ok: false, error: "sectionId required" };
     tidySectionLayout(secId);
     return { ok: true, sectionId: secId };
   }
@@ -1423,14 +1471,16 @@ function runCanvasCommand(cmd: Record<string, unknown>): Record<string, unknown>
     return { ok: true, followHost: Boolean(doc.followHost) };
   }
   if (action === "spark") {
-    const k = String(cmd.kind ?? "rise") as "intro" | "rise" | "morph" | "extend" | "sample";
-    applyQuickSpark(k);
+    const k = SPARKS.find((x) => x === String(cmd.kind ?? "rise"));
+    if (!k) return { ok: false, error: `Unknown spark '${String(cmd.kind)}'. Valid: ${SPARKS.join(", ")}` };
+    applyQuickSpark(k, secId);
     return { ok: true, kind: k };
   }
   if (action === "savePreset") {
     const name = typeof cmd.name === "string" && cmd.name.trim() ? cmd.name.trim() : "";
     const desc = typeof cmd.desc === "string" ? cmd.desc : "";
     const saved = saveCurrentCanvasPreset(name, desc);
+    if (!saved) return { ok: false, error: LIBRARY_FULL };
     return { ok: true, presetId: saved.id, name: saved.name, desc: saved.desc };
   }
   return { ok: false, error: `Unknown canvas action: ${action}` };
