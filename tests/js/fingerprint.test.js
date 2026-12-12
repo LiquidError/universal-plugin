@@ -11,7 +11,7 @@ const { execFileSync } = require('node:child_process');
 const { fingerprint } = require('./fingerprint');
 const { ROOT } = require('./host');
 
-const UPRENDER = path.join(ROOT, 'build', 'uprender');
+const UPRENDER = path.join(ROOT, 'build', process.platform === 'win32' ? 'uprender.exe' : 'uprender');
 const haveC = fs.existsSync(UPRENDER);
 const c = (dir) => execFileSync(UPRENDER, ['--fingerprint', dir], { encoding: 'utf8' }).trim();
 

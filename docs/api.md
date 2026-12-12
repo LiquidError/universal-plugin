@@ -45,6 +45,7 @@ Your code runs in **one JavaScript context that lives as long as the plug-in is 
 - **A save that fails** (a syntax error, or `init()` throws) leaves the previous version running. The status turns red, and the error shows at its line with its `dsp.js:<line>`. Fix it and save again.
 - **An exception in `process()`** mutes the plug-in until your next save (state is kept).
 - **An infinite loop** is caught by a watchdog. A `process()` block that runs more than 250 ms is stopped, and so is a compile/`init()` that runs more than 5 s. The status says so, and the plug-in is muted until your next save. Nothing else is harmed: fix the loop and save. Click the status (or hover it) for the DSP load (time spent in `process()` as a share of the audio time budget) to tell a patch that's merely too heavy from one that's stuck.
+- **Too much memory**, on Windows: a patch can keep 1 GB in typed arrays (about 45 minutes of stereo at 48 kHz). Past that `new Float32Array(…)` throws, and Restart empties `state`. A patch that fills 256 MB with other objects and plain arrays is stopped like an endless loop.
 - **⇧⌘S (*Save and restart*, under Save ▾)** saves and throws everything away: fresh context, empty `state`, `init()` from scratch. Knobs keep their positions. Use it after changing a buffer's length or type. It never changes your code.
 - **⌥⇧⌘S (or *Restart with default knobs* in the status menu)** does the same and also puts every knob back at its default, as if you had just loaded the patch.
 

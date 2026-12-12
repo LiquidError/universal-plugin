@@ -73,6 +73,21 @@
       this.compileCount++; paramCount = 0; paramHandles.length = 0; probeCount = 0; this.signals.length = 0; this.midiTransforms.length = 0;
       prevParams = thisParams; thisParams = new Map();   // handles by name: see param()
     },
+    // Before begin(): remembers the version that runs. Calling the result after a failed compile
+    // puts back what begin(), collect() and param() changed, so that version goes on as it was.
+    // (compileCount stays: the next compile needs a number of its own.)
+    keep() {
+      const lists = [paramHandles, this.signals, this.midiTransforms].map(l => [l, l.slice()]);
+      const fields = paramHandles.map(p => [p, Object.assign({}, p)]);
+      const hooks = this.hooks, mode = frameMode, params = paramCount, probes = probeCount;
+      const prev = prevParams, byName = new Map(thisParams);
+      return () => {
+        for (const [l, was] of lists) { l.length = 0; for (const x of was) l.push(x); }
+        for (const [p, was] of fields) Object.assign(p, was);
+        this.hooks = hooks; frameMode = mode; paramCount = params; probeCount = probes;
+        prevParams = prev; thisParams = byName;
+      };
+    },
 
     // The user's hooks, as found by the wrapper. Returns what the engine calls:
     // { init, process(inputs, outputs, frames, midi, midiCount), reset }.

@@ -1,0 +1,21 @@
+name: Idea
+description: Something you would like to make or do with it
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What do you want to make, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How could it work?
+      description: A sketch, a screenshot or an example from another tool helps.
+  - type: checkboxes
+    id: build
+    attributes:
+      label: Building it
+      options:
+        - label: I would like to build this myself, if you agree to the idea

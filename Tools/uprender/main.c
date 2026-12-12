@@ -197,7 +197,11 @@ static void usage(void) {
         "                [--midi <sample>:<hex>]... [--swap-at <block>:<file.js>]...\n"
         "                [--reset-at <block>]... [--host-reset-at <block>]...\n"
         "                [--wav out.wav] [--expect-rms <ch>:<min>:<max>]... [--quiet]\n"
-        "                [--inject <block>:<hexbytes>]...   (MIDI queued the way the UI sends it)\n");
+        "                [--inject <block>:<hexbytes>]...   (MIDI queued the way the UI sends it)\n"
+#ifdef _WIN32
+        "                [--transport <block>:<playing 0|1>:<bpm>:<quarter notes>[:<loop start>:<loop end>]]...   (the DAW's, from that block on)\n"
+#endif
+        );
 }
 
 int main(int argc, char **argv) {
@@ -206,6 +210,11 @@ int main(int argc, char **argv) {
     double sr = 48000; uint32_t frames = 512, blocks = 200, inCh = 2, outCh = 2;
     const char *inputKind = "silence"; double inFreq = 440, inAmp = 0.5;
     MidiEv midi[MAX_MIDI]; uint32_t nMidi = 0;
+#ifdef _WIN32
+    typedef struct { uint32_t block; bool playing; double bpm, quarters, loopStart, loopEnd; } TransportAt;
+    TransportAt transports[16]; uint32_t nTransports = 0;
+    TransportAt now = {0};
+#endif
     MidiEv inject[MAX_MIDI]; uint32_t nInject = 0;   // --inject <block>:<hex>: queued like UI MIDI
     Swap swaps[MAX_SWAPS]; uint32_t nSwaps = 0;
     uint32_t resets[MAX_SWAPS]; uint32_t nResets = 0;
@@ -248,6 +257,13 @@ int main(int argc, char **argv) {
             if (nMidi >= MAX_MIDI || !parse_midi(NEXT(), &midi[nMidi])) { fprintf(stderr, "bad --midi\n"); return 3; }
             nMidi++;
         }
+#ifdef _WIN32
+        else if (!strcmp(a, "--transport")) {
+            TransportAt t = {0}; int playing = 0;
+            if (nTransports >= 16 || sscanf(NEXT(), "%u:%d:%lf:%lf:%lf:%lf", &t.block, &playing, &t.bpm, &t.quarters, &t.loopStart, &t.loopEnd) < 4) { fprintf(stderr, "bad --transport\n"); return 3; }
+            t.playing = playing != 0; transports[nTransports++] = t;
+        }
+#endif
         else if (!strcmp(a, "--inject")) {   // <block>:<hex>, the UI's path: JSEngineQueueMIDI, delivered at frame 0
             if (nInject >= MAX_MIDI || !parse_midi(NEXT(), &inject[nInject])) { fprintf(stderr, "bad --inject\n"); return 3; }
             nInject++;
@@ -386,6 +402,15 @@ int main(int argc, char **argv) {
                 JSEnginePushMIDI(e, (uint32_t)(midi[m].sample - blockStart), midi[m].bytes, midi[m].len);
         }
         // process
+#ifdef _WIN32
+        if (b > 0 && now.playing) {
+            bool inLoop = now.quarters < now.loopEnd;
+            now.quarters += now.bpm / 60.0 * frames / sr;
+            if (inLoop && now.quarters >= now.loopEnd) now.quarters -= now.loopEnd - now.loopStart;
+        }
+        for (uint32_t t = 0; t < nTransports; t++) if (transports[t].block == b) now = transports[t];
+        JSEngineSetTransport(e, now.playing, now.bpm, now.quarters, now.loopStart, now.loopEnd);
+#endif
         JSEngineZeroOutputs(e, frames);
         bool ok = JSEngineProcess(e, frames);
         if (!ok) { JSEngineZeroOutputs(e, frames); failedBlocks++; }
