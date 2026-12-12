@@ -87,7 +87,8 @@ if (Test-Path $canvasTest) {
 }
 
 Write-Host "==> Audio engine tests (cargo test)"
-& cargo test --release --manifest-path "$root\Windows\jsengine-v8\Cargo.toml"
+# One at a time: each engine has a top-priority thread, and with few cores several of them starve the rest.
+& cargo test --release --manifest-path "$root\Windows\jsengine-v8\Cargo.toml" -- --test-threads=1
 if ($LASTEXITCODE -ne 0) { $fail++ }
 
 $winTests = "$root\build\up_win_tests.exe"
