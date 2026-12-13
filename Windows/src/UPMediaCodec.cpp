@@ -14,6 +14,7 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <propvarutil.h>
+#include <wrl/client.h>
 
 #define DR_WAV_IMPLEMENTATION
 #include "dr_wav.h"
@@ -366,27 +367,31 @@ static bool decodeAiffMemory(const std::vector<uint8_t>& raw, MediaBuffer& out, 
     return true;
 }
 
+// Runs fn when it goes out of scope, however that happens (a channel's allocation can throw).
+template <typename F>
+struct ScopeExit {
+    F fn;
+    bool armed = true;
+    ~ScopeExit() { if (armed) fn(); }
+};
+template <typename F>
+static ScopeExit<F> onScopeExit(F fn) { return ScopeExit<F>{std::move(fn)}; }
+
 static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::string& err) {
+    using Microsoft::WRL::ComPtr;
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool didCoInit = SUCCEEDED(coHr);
-    HRESULT mfHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-    if (FAILED(mfHr)) {
-        if (didCoInit) CoUninitialize();
+    const bool didCoInit = SUCCEEDED(coHr);
+    auto coDone = onScopeExit([didCoInit]() { if (didCoInit) CoUninitialize(); });
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
         err = "Media Foundation unavailable";
         return false;
     }
+    auto mfDone = onScopeExit([]() { MFShutdown(); });
+    // Declared after the guards: released before MFShutdown and CoUninitialize run.
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFMediaType> reqType, actualType;
 
-    auto cleanup = [&](IMFSourceReader* r, IMFMediaType* req, IMFMediaType* actual) {
-        if (actual) actual->Release();
-        if (req) req->Release();
-        if (r) r->Release();
-        MFShutdown();
-        if (didCoInit) CoUninitialize();
-    };
-
-    IMFSourceReader* reader = nullptr;
     if (FAILED(MFCreateSourceReaderFromURL(p.c_str(), nullptr, &reader)) || !reader) {
-        cleanup(reader, nullptr, nullptr);
         err = "Media Foundation could not open file";
         return false;
     }
@@ -394,23 +399,18 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
     reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
     reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
 
-    IMFMediaType* reqType = nullptr;
     if (FAILED(MFCreateMediaType(&reqType)) || !reqType) {
-        cleanup(reader, reqType, nullptr);
         err = "Media Foundation type allocation failed";
         return false;
     }
     reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     reqType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-    if (FAILED(reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, reqType))) {
-        cleanup(reader, reqType, nullptr);
+    if (FAILED(reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, reqType.Get()))) {
         err = "Media Foundation could not configure float PCM output";
         return false;
     }
 
-    IMFMediaType* actualType = nullptr;
     if (FAILED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &actualType)) || !actualType) {
-        cleanup(reader, reqType, actualType);
         err = "Media Foundation could not inspect decoded format";
         return false;
     }
@@ -420,7 +420,6 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
     actualType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
     actualType->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
     if (numCh == 0 || bits != 32) {
-        cleanup(reader, reqType, actualType);
         err = "Media Foundation unexpected PCM format";
         return false;
     }
@@ -432,32 +431,26 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
 
     while (true) {
         DWORD flags = 0;
-        IMFSample* sample = nullptr;
+        ComPtr<IMFSample> sample;
         HRESULT hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, &sample);
         failed = FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR);
-        if (failed || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-            if (sample) sample->Release();
-            break;
-        }
+        if (failed || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
         if (!sample) continue;
 
         // A sample whose audio can't be reached is a damaged read, not one to leave out: the rest would be
         // a shorter sound that looks whole.
-        IMFMediaBuffer* buf = nullptr;
+        ComPtr<IMFMediaBuffer> buf;
         if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) {
-            if (buf) buf->Release();
-            sample->Release();
             failed = true;
             break;
         }
         BYTE* ptr = nullptr;
         DWORD len = 0;
         if (FAILED(buf->Lock(&ptr, nullptr, &len))) {
-            buf->Release();
-            sample->Release();
             failed = true;
             break;
         }
+        auto unlock = onScopeExit([&buf]() { buf->Unlock(); });  // locked whatever it held
         if (ptr && len >= numCh * sizeof(float)) {
             size_t frames = len / (numCh * sizeof(float));
             const float* fptr = reinterpret_cast<const float*>(ptr);
@@ -476,13 +469,9 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
             }
             totalFrames += frames;
         }
-        buf->Unlock();  // locked whatever it held
-        buf->Release();
-        sample->Release();
         if (hitCap) break;
     }
 
-    cleanup(reader, reqType, actualType);
     if (failed || hitCap) {
         err = failed ? "the file is damaged: it could not be read to its end" : kTooLong;
         return false;

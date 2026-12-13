@@ -1445,8 +1445,6 @@ void UPWebView::handleBridgeMessage(const json& msg) {
         // A canvas or a preset comes as code, an example or a saved patch as a name.
         std::string err;
         const json load = msg.value("load", json());
-        // With the text it was read with: an edit made outside while the other one loads is still reported.
-        const FileSyncWin::LinkedPatchState linked = plugin_->files() ? plugin_->files()->linkedPatchState() : FileSyncWin::LinkedPatchState{};
         const std::string agentRequest = msg.value("agentRequest", "");
         bool expired = false;  // the agent was told there was no answer in time
         if (!agentRequest.empty() && agentHub_) {
@@ -1457,20 +1455,16 @@ void UPWebView::handleBridgeMessage(const json& msg) {
             expired = it == agentHub_->pending.end();
             if (!expired) it->second->started = true;
         }
-        if (expired || !plugin_->setPatchAside(msg.value("current", ""), err)) {
+        if (expired) {
             callPageFunction("__replaceRefused", json::array());
         } else if (load.is_object()) {
-            const std::string name = load.value("name", "");
-            bool loaded = load.value("type", "") == "linkPatch"
-                              ? plugin_->linkPatchFile(name, true)
-                              : plugin_->loadExamplePatch(name, load.value("library", ""), true);
-            if (loaded) {
-                callPageFunction("__replaceAccepted", json::array());
-            } else {
-                plugin_->files()->setLinkedPatch(linked.name, linked.known);
-                err = "Could not open " + name + ". Your patch is still loaded.";
-                callPageFunction("__replaceRefused", json::array());
-            }
+            // One step in the plug-in: a link that fails puts the one set aside back only if no other patch came
+            // in meanwhile (an agent's link_patch), or a Save would write that one into it.
+            const bool loaded = plugin_->replaceWithNamedPatch(msg.value("current", ""), load.value("type", "") == "linkPatch",
+                                                               load.value("name", ""), load.value("library", ""), err);
+            callPageFunction(loaded ? "__replaceAccepted" : "__replaceRefused", json::array());
+        } else if (!plugin_->setPatchAside(msg.value("current", ""), err)) {
+            callPageFunction("__replaceRefused", json::array());
         } else {
             callPageFunction("__replaceAccepted", json::array());
             SavePatchOptions opts;
@@ -2075,14 +2069,20 @@ bool UPWebView::handleChatMessage(const std::string& type, const json& msg) {
         return true;
     }
     if (type == "chatSetKey") {
-        ai->saveKeyAndSyncModel(msg.value("key", ""));
+        if (!ai->saveKeyAndSyncModel(msg.value("key", "")))
+            onChatEvent({{"ev", "error"}, {"needsKey", false},
+                         {"message", "The key wasn't saved: it was empty, couldn't be encrypted, or another DAW is using the key files. Try again in a moment."}});
         onChatEvent(ai->stateForPage());
         return true;
     }
     if (type == "chatDeleteKey") {
         std::string prov = msg.value("provider", "");
-        if (prov == "gemini") AISession::deleteApiKey(true);
-        else if (prov == "claude") AISession::deleteApiKey(false);
+        bool removed = true;
+        if (prov == "gemini") removed = AISession::deleteApiKey(true);
+        else if (prov == "claude") removed = AISession::deleteApiKey(false);
+        if (!removed)
+            onChatEvent({{"ev", "error"}, {"needsKey", false},
+                         {"message", "The key wasn't removed: another DAW is using the key files. Try again in a moment."}});
         onChatEvent(ai->stateForPage());
         return true;
     }

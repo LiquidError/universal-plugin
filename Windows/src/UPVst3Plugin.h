@@ -159,6 +159,11 @@ public:
     // Before another patch takes the place of one the user made: `current` is that patch as the page
     // holds it, kept in a file and unlinked. False, with the reason, if it must not be replaced.
     bool setPatchAside(const std::string& current, std::string& err);
+    // setPatchAside, then links the file `name` (link) or loads the example. If that fails, the link set aside
+    // is put back unless something has linked, loaded or saved a patch since. False, with the reason, if
+    // nothing was replaced.
+    bool replaceWithNamedPatch(const std::string& current, bool link, const std::string& name,
+                               const std::string& libraryId, std::string& err);
     std::string saveLibraryCode(const std::string& code, bool reload, std::optional<UnsavedEdits::Reader> writer = {},
                                 const std::optional<std::string>& editOf = {});
     void switchToSourceCode(const std::string& code);
@@ -167,7 +172,6 @@ public:
     bool linkPatchFile(const std::string& name, bool notifyView = true);
     bool loadExamplePatch(const std::string& name, const std::string& libraryId, bool notifyView = true);
     void applyLibrarySwitch(const LibraryRef& ref, bool notifyView = true);
-    void adoptLibraryStampIn(const std::string& source, bool notifyView = true);
     void applyLibraryToEngine();
 
     // Parameters & MIDI
@@ -233,6 +237,11 @@ private:
     void notifyObserver(const std::function<void(IPluginViewObserver*)>& fn);
     void setSourceLocked(const std::string& code);  // with stateMu_ held
     void switchToSourceLocked(const std::string& code);  // with stateMu_ held
+    void applyLibraryToEngineLocked();  // with stateMu_ held
+    // With stateMu_ held, so a save picks its @library line and writes in one step with the patch that goes in
+    // with this library. False (nothing changes) for no library or the one in use.
+    bool switchLibraryLocked(const LibraryRef& ref);
+    void notifyLibrarySwitched();  // after switchLibraryLocked, without stateMu_
     void noteRead(UnsavedEdits::Reader who, bool library, const std::string& code);
     bool hasUnreadEdits(UnsavedEdits::Reader who, bool library) const;
 

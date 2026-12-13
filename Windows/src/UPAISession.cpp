@@ -36,7 +36,8 @@ public:
     KeyFileLock() : threads_(gKeyFileMu) {
         named_ = CreateMutexW(nullptr, FALSE, L"Local\\UniversalPlugin.apiKeyFiles");
         if (named_) {
-            // Abandoned = a DAW quit holding it: ours now. After 5 s (a process hung holding it) it goes on unlocked.
+            // Abandoned = a DAW quit holding it: ours now. After 5 s (a process hung holding it) the key files
+            // are only read: nothing is written or deleted without it (held()), nor when the named mutex can't be made.
             const DWORD w = WaitForSingleObject(named_, 5000);
             held_ = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
         }
@@ -45,6 +46,7 @@ public:
         if (held_) ReleaseMutex(named_);
         if (named_) CloseHandle(named_);
     }
+    bool held() const { return held_; }
     KeyFileLock(const KeyFileLock&) = delete;
     KeyFileLock& operator=(const KeyFileLock&) = delete;
 
@@ -89,7 +91,8 @@ std::string AISession::loadApiKey(bool gemini) {
     if (raw.rfind("dpapi:", 0) != 0) {
         std::string clean = stripCRLF(raw);
         std::string enc;
-        if (dpapiEncryptToBase64(clean, enc)) FileSyncWin::writeTextFile(p, enc);  // the old file stays if it fails
+        // The old file stays if this fails, or if another DAW holds the files: the move happens next time.
+        if (lk.held() && dpapiEncryptToBase64(clean, enc)) FileSyncWin::writeTextFile(p, enc);
         scrubString(raw);
         return clean;
     }
@@ -115,6 +118,7 @@ bool AISession::storeApiKey(const std::string& rawKey, const std::string& active
     if (!encOk) return false;
 
     KeyFileLock lk;
+    if (!lk.held()) return false;
     return FileSyncWin::writeTextFile(dir / (gemini ? "gemini-api-key" : "anthropic-api-key"), enc);
 }
 
@@ -123,6 +127,7 @@ bool AISession::deleteApiKey(bool gemini) {
     if (dir.empty()) return false;
     fs::path p = dir / (gemini ? "gemini-api-key" : "anthropic-api-key");
     KeyFileLock lk;
+    if (!lk.held()) return false;
     std::error_code ec;
     return fs::remove(p, ec) || !fs::exists(p, ec);
 }

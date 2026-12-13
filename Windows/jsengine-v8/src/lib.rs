@@ -626,6 +626,29 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
     }
 
     #[test]
+    fn each_engine_keeps_this_threads_newest_request() {
+        unsafe {
+            // One thread saving to two instances: the second save must not take the first one's number.
+            let a = JSEngineCreate();
+            let b = JSEngineCreate();
+            save(a, "function process() {}");
+            let first = JSEngineLastRequestFromThisThread(a);
+            save(b, "function process() {}");
+            save(b, "function process() {}");
+            assert_eq!(first, JSEngineRequestedCompile(a));
+            assert_eq!(JSEngineLastRequestFromThisThread(a), first);
+            assert_eq!(JSEngineLastRequestFromThisThread(b), JSEngineRequestedCompile(b));
+            assert!(first != 0);
+            // Another thread made none.
+            let shared = a as usize;
+            let other = std::thread::spawn(move || JSEngineLastRequestFromThisThread(shared as *mut runtime::JSEngine));
+            assert_eq!(other.join().unwrap(), 0);
+            JSEngineDestroy(a);
+            JSEngineDestroy(b);
+        }
+    }
+
+    #[test]
     fn midi_says_when_it_is_full() {
         unsafe {
             let count = "let n = 0; function onMidi(m) { n++; } function process(i, o) { o[0] = n; }";
@@ -974,6 +997,31 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
                 n += 1;
             }
             assert_eq!(n, types::JSE_MEDIA_MAX_PENDING_WRITES);
+            JSEngineDestroy(e);
+        }
+    }
+
+    #[test]
+    fn a_full_write_queue_refuses_before_running_a_getter() {
+        unsafe {
+            // 16 waiting: the 17th is refused with the queue's error, and its channel getter never runs.
+            let e = engine(
+                "const a = [new Float32Array(1)]; let ran = 0;
+                 const watched = [0]; Object.defineProperty(watched, 0, { get() { ran = 1; throw new Error('getter'); } });
+                 function processBlock(i, o) {
+                   for (let k = 0; k < 16; k++) media.write('x', a);
+                   let why = '';
+                   try { media.write('out', watched); } catch (e) { why = String(e.message); }
+                   o[0].fill(ran === 0 && why.includes('too many pending writes') ? 1 : 0);
+                 }",
+            );
+            assert_eq!(render(e), Some(1.0), "{}", error(e));
+            let mut w = JSEngineTakeMediaWrites(e);
+            while !w.is_null() {
+                let next = (*w).next;
+                JSEngineFreeMediaWrite(w);
+                w = next;
+            }
             JSEngineDestroy(e);
         }
     }

@@ -718,6 +718,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("blur", onCancel);
+      cancelDragRef.current = () => {};
       setDragGhost(null);
       setSpliceTarget(null);
     };
@@ -770,6 +771,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     window.addEventListener("blur", onCancel);
+    cancelDragRef.current = onCancel;
   };
 
   // =========================================================================

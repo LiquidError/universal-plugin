@@ -178,6 +178,12 @@ pub fn cb_media_write(
         Some(e) => e,
         None => return,
     };
+    // A full queue is refused before anything runs the patch's own code (a name's toString, a channel getter).
+    // The same check after those steps (below) catches a getter that filled the last slot itself.
+    if e.pending_media_writes_count.load(Ordering::Acquire) >= JSE_MEDIA_MAX_PENDING_WRITES {
+        throw_error(scope, "media.write(): too many pending writes");
+        return;
+    }
     if args.length() < 3 || !args.get(1).is_object() {
         throw_error(scope, "media.write(name, [channels], { sampleRate })");
         return;

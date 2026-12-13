@@ -124,26 +124,41 @@ pub unsafe extern "C" fn JSEngineSetLibrarySource(
     g.library = Some(PendingLibrary { source, name, request });
 }
 
-// Engine serials start at 1: 0 in LAST_REQUEST means "none".
+// Engine serials start at 1: 0 in LAST_REQUESTS means "none".
 static NEXT_ENGINE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+// How many engines a thread remembers its newest request to: one per plug-in instance it saved to,
+// the least recently asked forgotten first (its next lookup gives 0, as for no request).
+const LAST_REQUEST_SLOTS: usize = 16;
+
 thread_local! {
-    // (engine serial, number): the newest request this thread made.
-    static LAST_REQUEST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    // (engine serial, number) per engine: the newest request this thread made to it, newest first.
+    static LAST_REQUESTS: std::cell::Cell<[(u64, u64); LAST_REQUEST_SLOTS]> =
+        const { std::cell::Cell::new([(0, 0); LAST_REQUEST_SLOTS]) };
 }
 
 /// Under `pending`, with the request in place (nothing reads it before the lock is let go).
 fn number_request(e: &JSEngine) -> u64 {
     let n = e.requested_compile.fetch_add(1, Ordering::AcqRel) + 1;
-    LAST_REQUEST.with(|c| c.set((e.serial, n)));
+    LAST_REQUESTS.with(|c| {
+        let mut slots = c.get();
+        // This engine's slot, else the oldest: everything before it moves down one, it goes first.
+        let at = slots.iter().position(|s| s.0 == e.serial).unwrap_or(LAST_REQUEST_SLOTS - 1);
+        slots.copy_within(0..at, 1);
+        slots[0] = (e.serial, n);
+        c.set(slots);
+    });
     n
 }
 
 /// Windows/include/JSEngineWin.h: the number of this thread's newest request to this engine.
 #[no_mangle]
 pub unsafe extern "C" fn JSEngineLastRequestFromThisThread(e: *mut JSEngine) -> u64 {
-    let (engine, n) = LAST_REQUEST.with(|c| c.get());
-    if e.is_null() || engine != (*e).serial { 0 } else { n }
+    if e.is_null() {
+        return 0;
+    }
+    let serial = (*e).serial;
+    LAST_REQUESTS.with(|c| c.get().iter().find(|s| s.0 == serial).map_or(0, |s| s.1))
 }
 
 pub const JSE_COMPILE_PENDING: i32 = 0;

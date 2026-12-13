@@ -110,6 +110,7 @@ int ControlServer::removeDeadPortFiles(const fs::path& dir) {
         const unsigned long long pid = std::stoull(digits);
         if (pid == 0 || pid > 0xFFFFFFFFull || pid == GetCurrentProcessId() || !processIsGone(static_cast<DWORD>(pid))) continue;
         std::error_code rmErr;
+        if (it->symlink_status(rmErr).type() != fs::file_type::regular) continue;  // only files the plug-in wrote
         if (fs::remove(it->path(), rmErr)) removed++;
     }
     return removed;

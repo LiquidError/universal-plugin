@@ -87,6 +87,11 @@ public:
     // Whether `text` is the linked file's as last read or written: false once another file is linked, or
     // the file was saved since, so a change reported before that is not applied over it.
     bool linkedTextIs(const std::string& text) const;
+    // +1 whenever another file is linked (or none), or the linked file is saved or removed.
+    uint64_t linkRevision() const;
+    // For onLinkedPatchChanged: whether `text`, reported by the last poll, is still the linked file's. Unlike
+    // linkedTextIs, false once another file is linked or the file saved since that poll, even with equal text.
+    bool reportedLinkedTextIs(const std::string& text) const;
 
     // Patches & examples
     std::vector<std::string> patchNames() const;
@@ -177,6 +182,8 @@ private:
     // Change detection caches
     std::string lastLibraryContent_;
     std::optional<std::string> lastLinkedContent_;  // none: not read yet
+    uint64_t linkRev_ = 0;
+    uint64_t reportedLinkRev_ = UINT64_MAX;  // linkRev_ when the poll last reported an edit
     std::vector<std::string> lastPatchNames_;
     std::vector<std::string> lastExampleNames_;
     std::string lastLibraryListSig_;

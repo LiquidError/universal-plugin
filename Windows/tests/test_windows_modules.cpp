@@ -860,16 +860,31 @@ static void testDeadPortFilesRemoved() {
     PROCESS_INFORMATION pi{}, live{};
     wchar_t cmd[] = L"cmd.exe /c exit 0";
     wchar_t waitCmd[] = L"cmd.exe /c pause";
-    DWORD deadPid = 0;
-    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 10000);
-        deadPid = pi.dwProcessId;
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    // Only a process seen to end counts as dead: one still running would rightly keep its file.
+    const auto endedPid = [&]() -> DWORD {
+        DWORD ended = 0;
+        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0) ended = pi.dwProcessId;
+            else TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        return ended;
+    };
+    const DWORD deadPid = endedPid();
+    const DWORD deadFolderPid = endedPid();
     const bool liveStarted = CreateProcessW(nullptr, waitCmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                                             nullptr, nullptr, &si, &live) != 0;
-    CHECK(deadPid != 0 && liveStarted, "the test starts a process that ends and one that runs");
+    CHECK(deadPid != 0 && deadFolderPid != 0 && deadFolderPid != deadPid && liveStarted, "the test starts a process that ends and one that runs");
+    if (deadPid == 0 || deadFolderPid == 0 || deadFolderPid == deadPid || !liveStarted) {
+        if (liveStarted) {
+            TerminateProcess(live.hProcess, 0);
+            CloseHandle(live.hThread);
+            CloseHandle(live.hProcess);
+        }
+        fs::remove_all(dir, ec);
+        return;
+    }
     const auto put = [&](const std::string& name) { std::ofstream(dir / name) << "{}"; };
     const std::string mine = "server-" + std::to_string(GetCurrentProcessId()) + ".json";
     const std::string dead = "server-" + std::to_string(deadPid) + ".json";
@@ -879,11 +894,14 @@ static void testDeadPortFilesRemoved() {
     put(dead);
     put(other);
     put(padded);
+    const std::string folder = "server-" + std::to_string(deadFolderPid) + ".json";  // a folder by that name
+    fs::create_directories(dir / folder, ec);
     put("server-notapid.json");
     put("other.json");
     const int removed = up::ControlServer::removeDeadPortFiles(dir);
     CHECK(removed == 1 && !fs::exists(dir / dead), "a gone process's server file is deleted");
     CHECK(fs::exists(dir / mine) && fs::exists(dir / other), "a running process's server file stays");
+    CHECK(fs::is_directory(dir / folder), "a folder with a server file's name stays");
     CHECK(fs::exists(dir / padded), "a name the plug-in never writes (a leading zero) stays");
     if (liveStarted) {
         TerminateProcess(live.hProcess, 0);
@@ -1182,10 +1200,15 @@ static void testMidiBlockFullOfNotes() {
     ons = offs = points = 0;
     for (int i = 0; i < 2048; i++) block.add(0, off, 3);
     block.add(5, on, 3);
-    block.add(6, off, 3);
+    const uint8_t lastOff[3] = {128, 72, 0};  // a pitch of its own: it must not take an earlier end's place
+    block.add(6, lastOff, 3);
     block.sort();
-    block.take(UINT32_MAX, 10000, count);
-    CHECK(ons == 0 && offs == 2048, "a block full of note ends takes nothing more");
+    bool lastKept = false;
+    block.take(UINT32_MAX, 10000, [&](uint32_t t, const uint8_t* bytes, uint32_t n) {
+        if (bytes[1] == 72) lastKept = true;
+        count(t, bytes, n);
+    });
+    CHECK(ons == 0 && offs == 2048 && !lastKept, "a block full of note ends takes nothing more");
 }
 
 static void testFileSyncLinks() {
@@ -1266,6 +1289,46 @@ static void testFileSyncLinks() {
     fs::remove_all(tmp, ec);
 }
 
+// A reported edit stays the link's only while nothing is linked or saved, even when the new link holds the same text.
+static void testFileSyncReportedLink() {
+    fs::path tmp = makeTempDir("up-filesync-reported");
+    fs::path bundled = tmp / "bundled", empty = tmp / "empty", root = tmp / "root";
+    fs::create_directories(bundled);
+    fs::create_directories(empty);
+    up::FileSyncWin::writeTextFile(bundled / "library.js", "let a = 1;\n");
+    up::FileSyncWin::writeTextFile(bundled / "name.txt", "Default\n");
+    up::FileSyncWin::writeTextFile(empty / "library.js", "// empty\n");
+    up::FileSyncWin sync(bundled, empty, root);
+    const fs::path patches = root / "patches";
+    std::error_code ec;
+
+    CHECK(sync.createPatch("A.js", "// a\n") && sync.createPatch("B.js", "// same\n"), "two patches");
+    std::string told;
+    bool currentThen = false;
+    sync.onLinkedPatchChanged = [&](const std::string& text, bool removed) {
+        if (removed) return;
+        told = text;
+        currentThen = sync.reportedLinkedTextIs(text);
+    };
+    sync.setLinkedPatch("A.js");
+    up::FileSyncWin::writeTextFile(patches / "A.js", "// same\n");
+    sync.pollChanges(0);
+    CHECK(told == "// same\n" && currentThen, "an edit is the link's when it's reported");
+
+    sync.setLinkedPatch("B.js");  // B's saved text is what A's edit said
+    CHECK(sync.linkedTextIs(told) && !sync.reportedLinkedTextIs(told), "not once another file is linked, though its text is the same");
+
+    sync.setLinkedPatch("A.js");
+    up::FileSyncWin::writeTextFile(patches / "A.js", "// edited\n");
+    sync.pollChanges(0);
+    CHECK(told == "// edited\n" && currentThen, "an edit to the file linked again is reported and current");
+    CHECK(sync.writePatch("A.js", "// edited\n"), "saved with the same text");
+    CHECK(!sync.reportedLinkedTextIs(told), "not once the file is saved, though with the same text");
+    sync.setLinkedPatch("");
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     testWinUtils();
     testMediaCodec();
@@ -1282,6 +1345,7 @@ int main() {
     testAISessionEffort();
     testMidiBlockFullOfNotes();
     testFileSyncLinks();
+    testFileSyncReportedLink();
 
     std::cout << "up_win_tests: " << gPass << " passed, " << gFail << " failed\n";
     return gFail == 0 ? 0 : 1;

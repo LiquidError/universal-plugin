@@ -568,6 +568,7 @@ void FileSyncWin::setLinkedPatch(const std::string& name) {
 void FileSyncWin::setLinkedPatch(const std::string& name, const std::optional<std::string>& known) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     linkedPatch_ = name;
+    linkRev_++;
     lastLinkedContent_.reset();
     if (known) lastLinkedContent_ = normalizeLF(ensureUtf8(*known));  // as readPatch returns it
 }
@@ -580,6 +581,16 @@ FileSyncWin::LinkedPatchState FileSyncWin::linkedPatchState() const {
 bool FileSyncWin::linkedTextIs(const std::string& text) const {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     return !linkedPatch_.empty() && lastLinkedContent_ == text;
+}
+
+uint64_t FileSyncWin::linkRevision() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return linkRev_;
+}
+
+bool FileSyncWin::reportedLinkedTextIs(const std::string& text) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return reportedLinkRev_ == linkRev_ && linkedTextIs(text);
 }
 
 bool FileSyncWin::isValidFileName(const std::string& name) {
@@ -647,7 +658,10 @@ bool FileSyncWin::writePatch(const std::string& name, const std::string& source)
     if (name.rfind("examples/", 0) == 0 && !library_.editable) return false;
     std::string norm = normalizeLF(source);
     if (!writeTextFile(patchPathForLocked(name), norm)) return false;
-    if (name == linkedPatch_) lastLinkedContent_ = norm;
+    if (name == linkedPatch_) {
+        lastLinkedContent_ = norm;
+        linkRev_++;
+    }
     return true;
 }
 
@@ -659,7 +673,10 @@ bool FileSyncWin::createPatch(const std::string& name, const std::string& source
     if (fs::exists(p, ec)) return false;
     std::string norm = normalizeLF(source);
     if (!writeTextFile(p, norm, false)) return false;  // another instance may have made it since
-    if (name == linkedPatch_) lastLinkedContent_ = norm;
+    if (name == linkedPatch_) {
+        lastLinkedContent_ = norm;
+        linkRev_++;
+    }
     return true;
 }
 
@@ -705,6 +722,7 @@ bool FileSyncWin::deletePatch(const std::string& name) {
     if (ok && linkedPatch_ == name) {
         linkedPatch_.clear();
         lastLinkedContent_.reset();
+        linkRev_++;
     }
     return ok;
 }
@@ -1022,6 +1040,7 @@ void FileSyncWin::pollChanges(uint64_t everyMs) {
             if (readPatch(linkedPatch_, cur)) {
                 if (cur != lastLinkedContent_) {
                     lastLinkedContent_ = cur;
+                    reportedLinkRev_ = linkRev_;
                     fireLinked = true;
                     linkedSrc = cur;
                 }
@@ -1030,6 +1049,7 @@ void FileSyncWin::pollChanges(uint64_t everyMs) {
                 linkedSrc = linkedPatch_;
                 linkedPatch_.clear();
                 lastLinkedContent_.reset();
+                linkRev_++;
                 fireLinked = true;
                 linkedRemoved = true;
             }

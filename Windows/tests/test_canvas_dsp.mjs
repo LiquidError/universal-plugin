@@ -1047,6 +1047,105 @@ const isSteps = (x, want) => {
   check(steps().map((s) => s.status).join() === "error,done,error" && msgs().length === 4, "chat/its-results-reach-the-restored-steps", `${steps().map((s) => s.status).join()} in ${msgs().length} messages`);
   window.__chat(JSON.stringify({ ev: "turnEnd", stopReason: "end_turn" }));
   check(!msgs().some((m) => m.streaming), "chat/the-restored-round-ends-with-the-turn");
+  // Gemini numbers its calls per prompt (gem_<round>_<n>): each prompt's result is its own.
+  const gem = (results) => results.flatMap((r, i) => [
+    { role: "user", content: `prompt ${i}` },
+    { role: "assistant", content: [{ type: "tool_use", id: "gem_0_1", name: "write_patch", input: {} }] },
+    ...(r ? [{ role: "user", content: [{ type: "tool_result", tool_use_id: "gem_0_1", ...r }] }] : []),
+  ]);
+  window.__chat(JSON.stringify({ ev: "state", busy: false }));
+  window.__chat(JSON.stringify({ ev: "history", messages: gem([{ content: "ok" }, { is_error: true, content: "later broke" }]) }));
+  check(steps().map((s) => s.status).join() === "done,error" && !steps()[0].detail, "chat/a-later-prompt's-result-with-the-same-id-isn't-an-earlier-one's", steps().map((s) => `${s.status}:${s.detail ?? ""}`).join());
+  window.__chat(JSON.stringify({ ev: "state", busy: true }));
+  window.__chat(JSON.stringify({ ev: "history", messages: gem([{ is_error: true, content: "earlier broke" }, null]) }));
+  check(steps().map((s) => s.status).join() === "error,running", "chat/an-earlier-prompt's-result-doesn't-end-a-running-call-with-the-same-id", steps().map((s) => s.status).join());
+  window.__chat(JSON.stringify({ ev: "turnEnd", stopReason: "end_turn" }));
+}
+
+// 12. The play surface: a press after Panic or Latch off plays, even while an older press is held.
+{
+  const surfacePath = path.join(outDir, "play-surface-test-bundle.mjs");
+  await esbuild.build({
+    stdin: {
+      contents: `export { PlaySurface } from "./Windows/ui/src/components/PlaySurface.tsx"; export * from "./Windows/ui/src/bridge.ts"; export { __render } from "react";`,
+      resolveDir: root,
+      loader: "ts",
+    },
+    bundle: true, format: "esm", outfile: surfacePath, logLevel: "silent", jsx: "automatic",
+    plugins: [{
+      // Hooks keep their slots across renders, effects run in the render, and elements are plain objects.
+      name: "react-without-a-dom",
+      setup(b) {
+        b.onResolve({ filter: /^react(\/jsx-runtime)?$|^@ui-sdk\// }, (a) => ({ path: a.path, namespace: "stub" }));
+        b.onLoad({ filter: /.*/, namespace: "stub" }, (a) => ({
+          contents: a.path === "react/jsx-runtime"
+            ? "export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx; export const Fragment = 'fragment';"
+            : a.path === "react"
+              ? `let slots = [], at = 0;
+                 export const __render = (f) => { at = 0; return f(); };
+                 export const useRef = (v) => (slots[at++] ??= { current: v });
+                 export const useState = (v) => { const s = (slots[at++] ??= { current: v }); return [s.current, (n) => { s.current = n; }]; };
+                 export const useEffect = (fn, deps) => { const k = at++, s = slots[k];
+                   if (!s || deps.some((d, j) => d !== s.deps[j])) { s?.cleanup?.(); slots[k] = { deps, cleanup: fn() }; } };
+                 export const useSyncExternalStore = (_s, get) => get();`
+              : "const C = () => null; export { C as SegmentedControl, C as SegmentedControlIndicator, C as SegmentedControlItem, C as Slider, C as SliderControl, C as SliderIndicator, C as SliderThumb, C as SliderTrack };",
+        }));
+      },
+    }],
+  });
+  const midi = [], on = {};
+  globalThis.HTMLElement ??= class {};
+  globalThis.window = {
+    chrome: { webview: { postMessage: (m) => m.type === "midi" && midi.push(m) } },
+    addEventListener: (t, f) => ((on[t] ??= new Set()).add(f)),
+    removeEventListener: (t, f) => on[t]?.delete(f),
+  };
+  const fire = (t, e) => [...(on[t] ?? [])].forEach((f) => f(e));
+  const ps = await import(`${pathToFileURL(surfacePath).href}?t=${Date.now()}`);
+  let latch = false, tree;
+  const render = () => { tree = ps.__render(() => ps.PlaySurface({ octave: 3, latch, activeNotes: ps.useStudioState().activeNotes })); };
+  const find = (n, pred) => {
+    if (!n || typeof n !== "object") return null;
+    if (Array.isArray(n)) { for (const c of n) { const f = find(c, pred); if (f) return f; } return null; }
+    return pred(n) ? n : find(n.props?.children, pred);
+  };
+  const C3 = 48; // octave 3: key A and the first pad
+  const pad = () => find(tree, (n) => /(^| )hw-pad( |$)/.test(n.props?.className ?? ""));
+  const keyDown = (key) => { fire("keydown", { key, target: null }); render(); };
+  const keyUp = (key) => { fire("keyup", { key }); render(); };
+  const padDown = (id) => { pad().props.onPointerDown({ pointerId: id, currentTarget: { setPointerCapture() {} } }); render(); };
+  const padUp = (id) => { fire("pointerup", { pointerId: id }); render(); };
+  const ons = () => midi.filter((m) => m.status === 0x90 && m.d1 === C3).length;
+  const offs = () => midi.filter((m) => m.status === 0x80 && m.d1 === C3).length;
+  render();
+
+  keyDown("a");
+  padDown(1);
+  check(ons() === 1, "play/a-note-held-twice-starts-once", `note-ons=${ons()}`);
+  padUp(1);
+  check(offs() === 0, "play/it-sounds-until-the-last-lets-go", `note-offs=${offs()}`);
+  keyUp("a");
+  check(offs() === 1, "play/the-last-release-stops-it", `note-offs=${offs()}`);
+
+  midi.length = 0;
+  keyDown("a");
+  ps.panicAllNotesOff();
+  render();
+  padDown(2);
+  check(ons() === 2, "play/a-press-after-panic-plays-while-the-older-is-held", `note-ons=${ons()}`);
+  padUp(2);
+  check(offs() === 2, "play/and-its-release-stops-it", `note-offs=${offs()} (one is Panic's)`);
+  keyUp("a");
+
+  midi.length = 0;
+  latch = true; render();
+  keyDown("a");
+  latch = false; ps.panicAllNotesOff(); render(); // what Latch off does
+  padDown(3);
+  check(ons() === 2, "play/a-press-after-latch-off-plays", `note-ons=${ons()}`);
+  padUp(3);
+  keyUp("a");
+  check(!ps.useStudioState().activeNotes.length, "play/nothing-is-left-sounding", `active=${ps.useStudioState().activeNotes}`);
 }
 
 console.log(`test_canvas_dsp: ${pass} passed, ${fail} failed`);

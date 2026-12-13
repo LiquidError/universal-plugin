@@ -22,6 +22,7 @@ uint64_t JSEngineCompletedCompile(JSEngine *e);
 
 // Any thread. The number of the newest request this thread made to this engine (0 if none): read it
 // right after the request, and it is that request's, whatever other threads asked for meanwhile.
+// A thread remembers this for the 16 engines it asked most recently (0 for one asked before them).
 uint64_t JSEngineLastRequestFromThisThread(JSEngine *e);
 
 // Any thread. What request `request` came to, with the status (patch text, isError, library text)

@@ -11,7 +11,7 @@ import {
   SliderThumb,
   SliderTrack,
 } from "@ui-sdk/react/slider";
-import { sendMidi } from "../bridge";
+import { isNoteSounding, sendMidi } from "../bridge";
 
 interface PlaySurfaceProps {
   octave: number;
@@ -53,8 +53,11 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
     sendMidi(0x90, midi, velocity);
   };
   // A note held by a key, a pointer and Enter at once sounds once, and until the last lets go.
+  // Holders of a note stopped since (Panic, Latch off) hold nothing: this press plays it, and its
+  // release stops it.
   const hold = (by: string | number, midi: number, velocity: number) => {
-    const sounding = !latchNow.current && [...held.current.values()].includes(midi);
+    const sounding = !latchNow.current && isNoteSounding(midi) && [...held.current.values()].includes(midi);
+    if (!sounding) for (const [k, n] of held.current) if (n === midi) held.current.delete(k);
     held.current.set(by, midi);
     if (!sounding) triggerOn(midi, velocity);
   };

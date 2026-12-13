@@ -378,6 +378,9 @@ export function sendMidi(status: number, d1: number, d2: number) {
   postNative({ type: "midi", status, d1, d2 });
 }
 
+/** Whether the page has a note-on out for this note that nothing has stopped (a note-off, Panic). */
+export const isNoteSounding = (note: number) => state.activeNotes.includes(note);
+
 export function panicAllNotesOff() {
   for (const n of state.activeNotes) {
     postNative({ type: "midi", status: 0x80, d1: n, d2: 0 });
@@ -974,15 +977,16 @@ export function initNativeBridge(): void {
         }
       } else if (ev.ev === "history" && Array.isArray(ev.messages)) {
         const restored: ChatMessage[] = [];
-        // What became of each tool call is in the user message after it.
-        const results = new Map<unknown, Record<string, unknown>>();
-        for (const m of ev.messages) {
-          if (!Array.isArray(m?.content)) continue;
-          for (const b of m.content) if (b?.type === "tool_result") results.set(b.tool_use_id, b);
-        }
         for (let i = 0; i < ev.messages.length; i++) {
           const m = ev.messages[i];
           if (!m || typeof m !== "object") continue;
+          // What became of each tool call is in the user message right after it. Only that one:
+          // Gemini's ids (gem_<round>_<n>) come back in every prompt.
+          const results = new Map<unknown, Record<string, unknown>>();
+          const next = ev.messages[i + 1];
+          if (next?.role === "user" && Array.isArray(next.content)) {
+            for (const b of next.content) if (b?.type === "tool_result") results.set(b.tool_use_id, b);
+          }
           const role = m.role === "user" ? "user" : "assistant";
           let text = "";
           const steps: ChatToolStep[] = [];

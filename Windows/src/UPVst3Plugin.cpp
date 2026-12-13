@@ -365,18 +365,21 @@ void UPVst3Plugin::setupFileSyncCallbacks() {
         }
         const std::string& src = text;
         std::string name;
+        bool switched = false;
         {
             // A link, an example or a project loaded since the poll read the file holds loadMu_, and a save
-            // holds stateMu_: once either has changed the link or its text, this text is no longer the file's.
+            // holds stateMu_: once either has changed the link or saved the file, this text is no longer the
+            // file's, even if another file holds the same. Checked before anything changes, then the library
+            // its @library line names and the code go in together.
             std::lock_guard<std::mutex> loading(loadMu_);
-            if (!files_->linkedTextIs(src)) return;
-            adoptLibraryStampIn(src, true);
             std::lock_guard<std::mutex> lk(stateMu_);
-            if (!files_->linkedTextIs(src)) return;
+            if (!files_->reportedLinkedTextIs(src)) return;
+            switched = switchLibraryLocked(FileSyncWin::parseLibraryStamp(src));
             setSourceLocked(src);
             JSEngineSetPendingSource(engine_, src.c_str());
             name = files_->linkedPatch();
         }
+        if (switched) notifyLibrarySwitched();
         pushHostLog("[files] " + name + " changed on disk \u2014 reloaded");
         notifyObserver([&](IPluginViewObserver* o) { o->onCodeChanged(src, true, false); });
     };
@@ -801,14 +804,16 @@ json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary, uint64_t be
             libErr = lib;
             replaced = (r == JSE_COMPILE_REPLACED);
         } else if (r == JSE_COMPILE_FORGOTTEN) {
-            // Done, but the engine no longer keeps its result (8 newer blocks have taken requests since):
-            // the live status is a later compile's, so it's given as that, not as this save's.
+            // The engine no longer keeps its result (8 newer blocks have taken requests since), nor whether
+            // it ran or a newer save took its place first: the live status is a later compile's, so it's given
+            // as that, not as this save's.
             return {
                 {"ok", true},
                 {"unknown", true},
                 {"engineAlive", secondsSinceLastRender() < 0.5},
-                {"status", "Saved and compiled, but newer saves have compiled since and this one's own result is no "
-                           "longer kept. The newest compile says: " + status +
+                {"status", "Saved, but newer saves have reached the audio engine since and this one's outcome is no "
+                           "longer available: it may have compiled, or been replaced before it ran. The newest "
+                           "compile says: " + status +
                            (libErr.empty() ? std::string() : " Library: " + libErr)},
                 {"isError", false},
                 {"libraryError", ""},
@@ -820,8 +825,27 @@ json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary, uint64_t be
             };
         }
     }
+    if (replaced) {
+        // Not wrong, it just never ran: the newer save's outcome is its own, so an error there isn't this one's.
+        return {
+            {"ok", true},
+            {"superseded", true},
+            {"engineAlive", secondsSinceLastRender() < 0.5},
+            {"status", "Saved, but a newer save replaced it before the audio engine compiled it, so this code never "
+                       "ran. The newer save's compile says: " + status +
+                       (libErr.empty() ? std::string() : " Library: " + libErr)},
+            {"isError", false},
+            {"libraryError", ""},
+            {"replacementStatus", status},
+            {"replacementIsError", isErr},
+            {"replacementLibraryError", libErr},
+            {"note", "A newer save replaced this one before the audio engine compiled it, so this code never ran."},
+            {"params", paramDeclsArray()},
+            {"logs", recentLogs()}
+        };
+    }
     bool ok = forLibrary ? libErr.empty() : !isErr;
-    json res = {
+    return {
         {"ok", ok},
         {"engineAlive", secondsSinceLastRender() < 0.5},
         {"status", status},
@@ -830,12 +854,6 @@ json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary, uint64_t be
         {"params", paramDeclsArray()},
         {"logs", recentLogs()}
     };
-    if (replaced) {
-        res["superseded"] = true;
-        res["note"] = "A newer save replaced this one before the audio engine compiled it, so this code never ran. "
-                      "The status is the newer save's.";
-    }
-    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,7 +1312,8 @@ tresult PLUGIN_API UPVst3Plugin::setState(IBStream* state) {
             chatStateJSON_ = chat;  // after that: the turn it ended could have put its own here
         }
 
-        const bool haveSource = fromFile || !src.empty();  // a project's empty dspSource is no patch
+        // An empty dspSource is a patch too (an empty one can be unlinked and saved); only a missing one isn't.
+        const bool haveSource = fromFile || (j.contains("dspSource") && j["dspSource"].is_string());
         if (haveSource) {
             std::lock_guard<std::mutex> lk(stateMu_);
             setSourceLocked(src);
@@ -1410,13 +1429,14 @@ bool UPVst3Plugin::hasUnreadEdits(UnsavedEdits::Reader who, bool library) const 
 }
 
 std::string UPVst3Plugin::savePatchCode(const std::string& rawCode, const SavePatchOptions& opts) {
-    std::string code = rawCode;
-    if (opts.stampLibrary && files_ && files_->available()) {
-        code = FileSyncWin::sourceWithStampLine(code, files_->libraryStampLine());
-    }
-    char errBuf[JSE_STATUS_CAP]{};
-    bool ok = JSEngineCheckSyntax(code.c_str(), true, "dsp.js", errBuf, sizeof errBuf);
-    std::string synErr = ok ? "" : std::string(errBuf);
+    const bool stamp = opts.stampLibrary && files_ && files_->available();
+    const auto stamped = [&] { return FileSyncWin::sourceWithStampLine(rawCode, files_->libraryStampLine()); };
+    const auto syntaxError = [](const std::string& c) {
+        char errBuf[JSE_STATUS_CAP]{};
+        return JSEngineCheckSyntax(c.c_str(), true, "dsp.js", errBuf, sizeof errBuf) ? std::string() : std::string(errBuf);
+    };
+    std::string code = stamp ? stamped() : rawCode;
+    std::string synErr = syntaxError(code);
 
     std::string linked;
     bool written = true;
@@ -1429,6 +1449,13 @@ std::string UPVst3Plugin::savePatchCode(const std::string& rawCode, const SavePa
             if (patchEdits_.get(sourceCode_).value_or(sourceCode_) != *opts.editOf) return kChangedMeanwhile;
         } else if (opts.writer && patchEdits_.unreadBy(*opts.writer, sourceCode_)) {
             return kTypedMeanwhile;
+        }
+        if (stamp) {  // a load switches the library under this lock: the line is the one in use as this goes in
+            std::string now = stamped();
+            if (now != code) {
+                code = std::move(now);
+                synErr = syntaxError(code);
+            }
         }
         written = linked.empty() || files_->writePatch(linked, code);
         if (written && opts.linkAs && files_) files_->setLinkedPatch(*opts.linkAs, code);
@@ -1463,6 +1490,39 @@ bool UPVst3Plugin::setPatchAside(const std::string& current, std::string& err) {
     }
     pushHostLog("[files] your patch is kept as " + kept);
     return true;
+}
+
+bool UPVst3Plugin::replaceWithNamedPatch(const std::string& current, bool link, const std::string& name,
+                                         const std::string& libraryId, std::string& err) {
+    if (!files_) {
+        err = "Your patch was not replaced: a copy of it could not be saved.";
+        return false;
+    }
+    FileSyncWin::LinkedPatchState before;
+    uint64_t rev = 0;
+    std::string src, kept;
+    {   // the link set aside, and what's loaded then, in one step: the put-back below compares with them
+        std::lock_guard<std::mutex> loading(loadMu_);
+        std::lock_guard<std::mutex> lk(stateMu_);
+        before = files_->linkedPatchState();
+        kept = files_->setPatchAside(current);
+        rev = files_->linkRevision();
+        src = sourceCode_;
+    }
+    if (kept.empty()) {
+        err = "Your patch was not replaced: a copy of it could not be saved.";
+        return false;
+    }
+    pushHostLog("[files] your patch is kept as " + kept);
+    if (link ? linkPatchFile(name, true) : loadExamplePatch(name, libraryId, true)) return true;
+    {   // Linked again as it was, with the text it was read with, only if nothing has linked, loaded or saved a
+        // patch since: else an ordinary Save would write that one into this file.
+        std::lock_guard<std::mutex> loading(loadMu_);
+        std::lock_guard<std::mutex> lk(stateMu_);
+        if (files_->linkRevision() == rev && sourceCode_ == src) files_->setLinkedPatch(before.name, before.known);
+    }
+    err = "Could not open " + name + ". Your patch is still loaded.";
+    return false;
 }
 
 std::string UPVst3Plugin::saveLibraryCode(const std::string& code, bool reload, std::optional<UnsavedEdits::Reader> writer,
@@ -1549,14 +1609,22 @@ void UPVst3Plugin::applyLibrarySwitch(const LibraryRef& ref, bool notifyView) {
     }
 }
 
-void UPVst3Plugin::adoptLibraryStampIn(const std::string& source, bool notifyView) {
-    if (!files_ || !files_->available()) return;
-    LibraryRef ref = FileSyncWin::parseLibraryStamp(source);
-    if (ref.empty()) return;
-    LibraryRef cur = files_->libraryRef();
-    if (ref.id != cur.id || ref.fp != cur.fp) {
-        applyLibrarySwitch(ref, notifyView);
-    }
+bool UPVst3Plugin::switchLibraryLocked(const LibraryRef& ref) {
+    if (!files_ || !files_->available() || ref.empty()) return false;
+    const LibraryRef cur = files_->libraryRef();
+    if (ref.id == cur.id && ref.fp == cur.fp) return false;
+    files_->setLibraryRef(ref);
+    applyLibraryToEngineLocked();
+    return true;
+}
+
+void UPVst3Plugin::notifyLibrarySwitched() {
+    const std::string libCode = currentLibraryCode();
+    notifyObserver([&](IPluginViewObserver* o) {
+        o->onLibraryCodeChanged(libCode, false);
+        o->onLibraryFilesChanged();
+        o->onPatchFilesChanged();
+    });
 }
 
 bool UPVst3Plugin::linkPatchFile(const std::string& name, bool notifyView) {
@@ -1564,13 +1632,16 @@ bool UPVst3Plugin::linkPatchFile(const std::string& name, bool notifyView) {
     if (!files_ || !files_->available()) return false;
     std::string code;
     if (!files_->readPatch(name, code)) return false;
-    adoptLibraryStampIn(code, notifyView);
-    {   // together: a save in between would write the patch loaded before into this file
+    bool switched = false;
+    {   // together, with the library its @library line names: a save in between would write the patch loaded
+        // before into this file, or stamp that patch with this one's library
         std::lock_guard<std::mutex> lk(stateMu_);
+        switched = switchLibraryLocked(FileSyncWin::parseLibraryStamp(code));
         files_->setLinkedPatch(name, code);
         switchToSourceLocked(code);
     }
     if (notifyView) {
+        if (switched) notifyLibrarySwitched();
         notifyObserver([&](IPluginViewObserver* o) {
             o->onCodeChanged(code, true, false);
             o->onPatchFilesChanged();
@@ -1585,16 +1656,17 @@ bool UPVst3Plugin::loadExamplePatch(const std::string& name, const std::string& 
     std::string code;
     LibraryRef switchTo;
     if (!files_->readExample(name, libraryId, code, &switchTo)) return false;
-    if (!switchTo.empty()) {
-        applyLibrarySwitch(switchTo, notifyView);
-    }
-    code = FileSyncWin::sourceWithStampLine(code, files_->libraryStampLine());
-    {   // together: a save in between would write the example into the file linked before
+    bool switched = false;
+    {   // together, with its library: a save in between would write the example into the file linked before,
+        // or stamp the patch linked before with the example's library
         std::lock_guard<std::mutex> lk(stateMu_);
+        switched = switchLibraryLocked(switchTo);
+        code = FileSyncWin::sourceWithStampLine(code, files_->libraryStampLine());
         files_->setLinkedPatch("");
         switchToSourceLocked(code);
     }
     if (notifyView) {
+        if (switched) notifyLibrarySwitched();
         notifyObserver([&](IPluginViewObserver* o) {
             o->onCodeChanged(code, false, true);
             o->onPatchFilesChanged();
@@ -1605,6 +1677,10 @@ bool UPVst3Plugin::loadExamplePatch(const std::string& name, const std::string& 
 
 void UPVst3Plugin::applyLibraryToEngine() {
     std::lock_guard<std::mutex> lk(stateMu_);
+    applyLibraryToEngineLocked();
+}
+
+void UPVst3Plugin::applyLibraryToEngineLocked() {
     libraryEdits_.clear();  // another library, or this one changed on disk: they were to code that is gone
     if (!engine_) return;
     std::string src = currentLibraryCode();

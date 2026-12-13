@@ -84,6 +84,11 @@ def http_json(
         return 0, {"error": str(e), "answerTimedOut": isinstance(e, (TimeoutError, socket.timeout))}
 
 
+# For every ui_* and canvas_act call: the plug-in waits up to 2.5 s for the window, then up to 15 s more for
+# a patch replacement the window has begun (UPWebView.cpp, uiAgentChannel), and answers only after that.
+UI_AGENT_TIMEOUT = 20.0
+
+
 def discover_servers(silent: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """The servers that answer to their token. The ports that took the connection and didn't answer in
     time go in `silent`: their instances are unknown, not absent."""
@@ -196,7 +201,7 @@ TOOLS = [
     },
     {
         "name": "set_patch",
-        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true`: a newer save replaced it before it compiled, so it never ran. `unknown: true`: it compiled, but its result is no longer kept (`currentStatus` is the newest compile's). Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true` (with `ok: true`): a newer save replaced it before it compiled, so it never ran; `replacementStatus`, `replacementIsError` and `replacementLibraryError` are the newer save's result. `unknown: true`: its outcome is no longer available (it may have compiled, or been replaced before it ran); `currentStatus` is the newest compile's. Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -210,7 +215,7 @@ TOOLS = [
     },
     {
         "name": "edit_patch",
-        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true`: a newer save replaced it before it compiled, so it never ran. `unknown: true`: it compiled, but its result is no longer kept (`currentStatus` is the newest compile's).",
+        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true` (with `ok: true`): a newer save replaced it before it compiled, so it never ran; `replacementStatus`, `replacementIsError` and `replacementLibraryError` are the newer save's result. `unknown: true`: its outcome is no longer available (it may have compiled, or been replaced before it ran); `currentStatus` is the newest compile's.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -223,7 +228,7 @@ TOOLS = [
     },
     {
         "name": "set_library",
-        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true`: a newer save replaced it before it compiled, so it never ran. `unknown: true`: it compiled, but its result is no longer kept (`currentStatus` is the newest compile's). Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true` (with `ok: true`): a newer save replaced it before it compiled, so it never ran; `replacementStatus`, `replacementIsError` and `replacementLibraryError` are the newer save's result. `unknown: true`: its outcome is no longer available (it may have compiled, or been replaced before it ran); `currentStatus` is the newest compile's. Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -474,7 +479,7 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         return body
     if name == "ui_snapshot":
         payload = {"op": "snapshot", "payload": {}}
-        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=5.0)
+        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=UI_AGENT_TIMEOUT)
         return body
     if name == "ui_query":
         q: Dict[str, Any] = {}
@@ -482,16 +487,16 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             if k in args and args[k]:
                 q[k] = args[k]
         payload = {"op": "query", "payload": q}
-        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=5.0)
+        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=UI_AGENT_TIMEOUT)
         return body
     if name == "ui_act":
         payload = {"op": "act", "payload": {"steps": args.get("steps", [])}}
-        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=5.0)
+        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=UI_AGENT_TIMEOUT)
         return body
     if name == "canvas_act":
         cmd = {k: v for k, v in args.items() if k != "instance_id"}
         payload = {"op": "canvas", "payload": cmd}
-        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=5.0)
+        _, body = http_json(port, f"{base}/ui_agent", tok, method="POST", payload=payload, timeout=UI_AGENT_TIMEOUT)
         return body
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
