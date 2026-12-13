@@ -348,9 +348,12 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
             let deliver = |e| {
                 JSEngineDeliverMedia(e, name.as_ptr(), 1, 3, 48000.0, [samples.as_ptr()].as_ptr(), std::ptr::null());
             };
+            // Most of the heap is filled at the top level, which has the compile's 5 s: a callback has
+            // 250 ms, and on CI's slower runner none of the three cases filled all of it in that time.
             let patch = |fill: &str| {
                 format!(
                     "let runs = 0; const a = state.a = [];
+                     for (let i = 0; i < 20000; i++) a.push(new Array(1000).fill(1.5));
                      const again = () => {{ log('ran on'); throw new Error('ran on'); }};
                      const fill = () => {{ if (runs++) again(); {} }};
                      {} function process() {{ if (runs) again(); }}",
