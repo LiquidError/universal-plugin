@@ -72,6 +72,33 @@
     begin() {
       this.compileCount++; paramCount = 0; paramHandles.length = 0; probeCount = 0; this.signals.length = 0; this.midiTransforms.length = 0;
       prevParams = thisParams; thisParams = new Map();   // handles by name: see param()
+      // The library's Signal.collect() target. A compile stopped by the time limit inside it (a
+      // Voice's constructor) runs no finally, so the next compile's top-level signals would go
+      // into that list, never swept. (Found by name, like scopes() in keep(): any library version.
+      // The try: a library that threw before its declaration leaves the name uninitialized.)
+      try { if (typeof signalCollector !== 'undefined') signalCollector = null; } catch (e) {}
+    },
+    // Before begin(): remembers the version that runs. Calling the result after a failed compile
+    // puts back what begin(), collect() and param() changed, so that version goes on as it was.
+    // (compileCount stays: the next compile needs a number of its own.)
+    keep() {
+      const lists = [paramHandles, this.signals, this.midiTransforms].map(l => [l, l.slice()]);
+      const fields = paramHandles.map(p => [p, Object.assign({}, p)]);
+      const hooks = this.hooks, mode = frameMode, params = paramCount, probes = probeCount;
+      const prev = prevParams, byName = new Map(thisParams);
+      // The library's list of scopes: it starts a new one at the first scopes() of a compile, so it
+      // is asked for again afterwards. (Found by name: that works for every version of the library.)
+      const scopes = () => { try { const l = g.scopes(); return Array.isArray(l) ? l : []; } catch (e) { return []; } };
+      const watched = scopes().slice();
+      const put = (l, was) => { l.length = 0; for (const x of was) l.push(x); };
+      return () => {
+        for (const [l, was] of lists) put(l, was);
+        for (const [p, was] of fields) Object.assign(p, was);
+        this.hooks = hooks; frameMode = mode; paramCount = params; probeCount = probes;
+        prevParams = prev; thisParams = byName;
+        // Last and on its own: a library's list may refuse it (frozen), and the rest is back by then.
+        try { put(scopes(), watched); } catch (e) {}
+      };
     },
 
     // The user's hooks, as found by the wrapper. Returns what the engine calls:
@@ -297,11 +324,24 @@
   function media(name) {
     if (typeof name !== 'string' || !name || name.indexOf('/') >= 0 || name.indexOf('..') >= 0) throw new Error('media(): pass a file name in media/, like "table.wav"');
     let h = mediaHandles.get(name);
-    if (!h) {
-      h = new Media(name); mediaHandles.set(name, h);
-      if (typeof g.__mediaRequest === 'function') g.__mediaRequest(name);
-    }
+    if (!h) { h = new Media(name); mediaHandles.set(name, h); h._refusedIn = -1; ask(h); }
+    // Refused (the host had too many names waiting): asked again by the next compile that wants it.
+    else if (h._refusedIn >= 0 && h._refusedIn !== rt.compileCount) ask(h);
     return h;
+  }
+  // A host whose __mediaRequest returns false didn't take the name (the Windows engine, at 1024 waiting).
+  function ask(h) {
+    if (typeof g.__mediaRequest !== 'function') return;
+    if (g.__mediaRequest(h.name) !== false) {
+      if (h._refusedIn >= 0) h.error = '';
+      h._refusedIn = -1;
+      return;
+    }
+    if (h._refusedIn < 0) {
+      h.error = 'too many files asked for at once: asked again at the next save';
+      g.log('media/' + h.name + ': ' + h.error);
+    }
+    h._refusedIn = rt.compileCount;
   }
   media.files = [];
   media.onChange = function (fn) { mediaListeners.push(fn); };

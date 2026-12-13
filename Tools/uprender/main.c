@@ -44,6 +44,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <locale.h>
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #define MAX_MIDI 4096
 #define MAX_SWAPS 16
@@ -197,15 +202,46 @@ static void usage(void) {
         "                [--midi <sample>:<hex>]... [--swap-at <block>:<file.js>]...\n"
         "                [--reset-at <block>]... [--host-reset-at <block>]...\n"
         "                [--wav out.wav] [--expect-rms <ch>:<min>:<max>]... [--quiet]\n"
-        "                [--inject <block>:<hexbytes>]...   (MIDI queued the way the UI sends it)\n");
+        "                [--inject <block>:<hexbytes>]...   (MIDI queued the way the UI sends it)\n"
+#ifdef _WIN32
+        "                [--transport <block>:<playing 0|1>:<bpm>:<quarter notes>[:<loop start>:<loop end>]]...   (the DAW's, from that block on)\n"
+#endif
+        );
 }
 
+#ifdef _WIN32
+// The arguments in UTF-8, as everywhere else (argv has them in the system's code page, which may
+// not even have the letters), and fopen() told that paths are.
+static char **utf8_args(int *argc) {
+    setlocale(LC_CTYPE, ".UTF-8");
+    wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), argc);
+    if (!wide) return NULL;
+    char **args = calloc((size_t)*argc + 1, sizeof *args);
+    for (int i = 0; args && i < *argc; i++) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, NULL, 0, NULL, NULL);
+        if (!(args[i] = malloc((size_t)n + 1))) return NULL;
+        WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, args[i], n, NULL, NULL);
+    }
+    LocalFree(wide);
+    return args;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    argv = utf8_args(&argc);
+    if (!argv) { fprintf(stderr, "cannot read the arguments\n"); return 3; }
+#endif
     if (argc < 2) { usage(); return 3; }
     const char *path = NULL;
     double sr = 48000; uint32_t frames = 512, blocks = 200, inCh = 2, outCh = 2;
     const char *inputKind = "silence"; double inFreq = 440, inAmp = 0.5;
     MidiEv midi[MAX_MIDI]; uint32_t nMidi = 0;
+#ifdef _WIN32
+    typedef struct { uint32_t block; bool playing; double bpm, quarters, loopStart, loopEnd; } TransportAt;
+    TransportAt transports[16]; uint32_t nTransports = 0;
+    TransportAt now = {0};
+#endif
     MidiEv inject[MAX_MIDI]; uint32_t nInject = 0;   // --inject <block>:<hex>: queued like UI MIDI
     Swap swaps[MAX_SWAPS]; uint32_t nSwaps = 0;
     uint32_t resets[MAX_SWAPS]; uint32_t nResets = 0;
@@ -248,6 +284,16 @@ int main(int argc, char **argv) {
             if (nMidi >= MAX_MIDI || !parse_midi(NEXT(), &midi[nMidi])) { fprintf(stderr, "bad --midi\n"); return 3; }
             nMidi++;
         }
+#ifdef _WIN32
+        else if (!strcmp(a, "--transport")) {
+            TransportAt t = {0}; int playing = 0, n = 0, m = 0;
+            const char *spec = NEXT();
+            bool ok = nTransports < 16 && sscanf(spec, "%u:%d:%lf:%lf%n", &t.block, &playing, &t.bpm, &t.quarters, &n) == 4;
+            if (ok && spec[n]) { ok = sscanf(spec + n, ":%lf:%lf%n", &t.loopStart, &t.loopEnd, &m) == 2; n += m; }
+            if (!ok || spec[n] || (playing != 0 && playing != 1)) { fprintf(stderr, "bad --transport\n"); return 3; }
+            t.playing = playing; transports[nTransports++] = t;
+        }
+#endif
         else if (!strcmp(a, "--inject")) {   // <block>:<hex>, the UI's path: JSEngineQueueMIDI, delivered at frame 0
             if (nInject >= MAX_MIDI || !parse_midi(NEXT(), &inject[nInject])) { fprintf(stderr, "bad --inject\n"); return 3; }
             nInject++;
@@ -386,6 +432,17 @@ int main(int argc, char **argv) {
                 JSEnginePushMIDI(e, (uint32_t)(midi[m].sample - blockStart), midi[m].bytes, midi[m].len);
         }
         // process
+#ifdef _WIN32
+        if (b > 0 && now.playing) {
+            double loop = now.loopEnd - now.loopStart;
+            bool inLoop = now.loopEnd != 0 && loop > 0 && now.quarters < now.loopEnd;
+            now.quarters += now.bpm / 60.0 * frames / sr;
+            // A block can be longer than the loop.
+            if (inLoop && now.quarters >= now.loopEnd) now.quarters = now.loopStart + fmod(now.quarters - now.loopStart, loop);
+        }
+        for (uint32_t t = 0; t < nTransports; t++) if (transports[t].block == b) now = transports[t];
+        JSEngineSetTransport(e, now.playing, now.bpm, now.quarters, now.loopStart, now.loopEnd);
+#endif
         JSEngineZeroOutputs(e, frames);
         bool ok = JSEngineProcess(e, frames);
         if (!ok) { JSEngineZeroOutputs(e, frames); failedBlocks++; }

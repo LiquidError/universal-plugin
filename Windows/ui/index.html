@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Universal Plug-In Studio</title>
+    <style>
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #0f1117;
+        color: #e2e8f0;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        overflow: hidden;
+      }
+      .up-boot-splash {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: #0f1117;
+      }
+      .up-boot-ring {
+        width: 40px;
+        height: 40px;
+        border-radius: 50%;
+        border: 2.5px solid rgba(56, 189, 248, 0.16);
+        border-top-color: #38bdf8;
+        border-right-color: #f97316;
+        animation: upSpin 0.85s linear infinite;
+      }
+      .up-boot-title {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+        color: #e2e8f0;
+      }
+      .up-boot-sub {
+        font-size: 11px;
+        color: #64748b;
+        margin-top: -8px;
+      }
+      @keyframes upSpin {
+        to { transform: rotate(360deg); }
+      }
+      .up-boot-splash button {
+        margin: 0 4px;
+        padding: 6px 12px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 6px;
+        background: #1f222b;
+        color: #e2e8f0;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+    </style>
+    <script>
+      // Outside the bundle, because it is for when the bundle doesn't load or start. React clears it
+      // away if Studio comes up after all.
+      (() => {
+        const help = () => {
+          const root = document.getElementById("root");
+          if (!root || (root.childElementCount && !root.querySelector(".up-boot-splash"))) return;
+          root.innerHTML =
+            '<div class="up-boot-splash" role="alert"><div class="up-boot-title">STUDIO DIDN\'T START</div>' +
+            '<div class="up-boot-sub">This is only the window. Your patch is still loaded.</div>' +
+            '<div><button type="button">Try again</button><button type="button">Open Classic</button></div></div>';
+          const [retry, classic] = root.querySelectorAll("button");
+          retry.onclick = () => location.reload();
+          classic.onclick = () => window.chrome?.webview?.postMessage({ type: "switchUi", mode: "classic" });
+        };
+        // `true`: a script that fails to load doesn't bubble. Wait for React to clear a failed render.
+        window.addEventListener("error", () => setTimeout(help), true);
+        setTimeout(help, 15000);
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root">
+      <div class="up-boot-splash">
+        <div class="up-boot-ring"></div>
+        <div class="up-boot-title">UNIVERSAL STUDIO</div>
+        <div class="up-boot-sub">Loading audio canvas…</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

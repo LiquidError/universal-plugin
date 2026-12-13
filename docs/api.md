@@ -45,6 +45,7 @@ Your code runs in **one JavaScript context that lives as long as the plug-in is 
 - **A save that fails** (a syntax error, or `init()` throws) leaves the previous version running. The status turns red, and the error shows at its line with its `dsp.js:<line>`. Fix it and save again.
 - **An exception in `process()`** mutes the plug-in until your next save (state is kept).
 - **An infinite loop** is caught by a watchdog. A `process()` block that runs more than 250 ms is stopped, and so is a compile/`init()` that runs more than 5 s. The status says so, and the plug-in is muted until your next save. Nothing else is harmed: fix the loop and save. Click the status (or hover it) for the DSP load (time spent in `process()` as a share of the audio time budget) to tell a patch that's merely too heavy from one that's stuck.
+- **Too much memory**, on Windows: a patch can keep 1 GB in typed arrays (about 45 minutes of stereo at 48 kHz). Past that `new Float32Array(…)` throws, and Restart empties `state`. A patch that fills 256 MB with other objects and plain arrays is stopped like an endless loop.
 - **⇧⌘S (*Save and restart*, under Save ▾)** saves and throws everything away: fresh context, empty `state`, `init()` from scratch. Knobs keep their positions. Use it after changing a buffer's length or type. It never changes your code.
 - **⌥⇧⌘S (or *Restart with default knobs* in the status menu)** does the same and also puts every knob back at its default, as if you had just loaded the patch.
 
@@ -301,7 +302,7 @@ Use `fill: var(--accent)` in SVG, `getComputedStyle(el).getPropertyValue('--acce
 
 ## Audio files
 
-Audio files live in `~/Music/Universal Plug-In/media/`. A patch reads one with `const table = media("basic-shapes.wav")`, declared like a param. The handle has `.ready`, `.channels[]` as Float32Arrays, `.frames`, `.sampleRate`, `.error`, and `.onLoad(fn)`. The plug-in decodes the file off the audio thread (WAV, AIFF, CAF, MP3, M4A: whatever the system decodes) and hands it over at a block boundary. A file that changes on disk is reloaded, and `onLoad` fires again. Handles are kept by name across saves, so a save never re-reads a file.
+Audio files live in `~/Music/Universal Plug-In/media/`. A patch reads one with `const table = media("basic-shapes.wav")`, declared like a param. The handle has `.ready`, `.channels[]` as Float32Arrays, `.frames`, `.sampleRate`, `.error`, and `.onLoad(fn)`. The plug-in decodes the file off the audio thread (WAV, AIFF, CAF, MP3, M4A: whatever the system decodes) and hands it over at a block boundary. A file that changes on disk is reloaded, and `onLoad` fires again. Handles are kept by name across saves, so a save never re-reads a file. On Windows the engine takes at most 1024 file names at once: past that, `.error` says so and the file is asked for again at the next save that calls `media()` with its name.
 
 `media.files` is the folder's listing, kept current (`media.onChange(fn)`). So `param("Wavetable", { choices: media.files })` is a Logic menu of your files. It's fixed at compile, so ⌘S after dropping in a new one.
 

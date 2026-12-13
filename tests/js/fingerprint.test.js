@@ -11,12 +11,11 @@ const { execFileSync } = require('node:child_process');
 const { fingerprint } = require('./fingerprint');
 const { ROOT } = require('./host');
 
-const UPRENDER = path.join(ROOT, 'build', 'uprender');
+const UPRENDER = path.join(ROOT, 'build', process.platform === 'win32' ? 'uprender.exe' : 'uprender');
 const haveC = fs.existsSync(UPRENDER);
 const c = (dir) => execFileSync(UPRENDER, ['--fingerprint', dir], { encoding: 'utf8' }).trim();
 
-function folder(files) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upfp-'));
+function folder(files, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upfp-'))) {
   for (const [rel, body] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
     fs.writeFileSync(path.join(dir, rel), body);
@@ -37,6 +36,15 @@ test('the C fingerprint matches the Node one', { skip: !haveC && 'build/uprender
   assert.equal(c(dir), fingerprint(dir));
   const def = path.join(ROOT, 'Extension', 'Resources', 'default-library');
   assert.equal(c(def), fingerprint(def));
+});
+
+test('a folder whose path is not ASCII', { skip: !haveC && 'build/uprender not built (tests/run.sh builds it)' }, () => {
+  // Written in place, not copied: copied with fs.cpSync, this failed on GitHub's Windows runner (Node 22)
+  // but not locally (Node 25). On the same runner uprender read a folder like it made with mkdirSync
+  // (uprender.test.js). The cause wasn't found.
+  const dir = folder(BASE, path.join(folder({}), 'Jos\u00e9 \u65e5\u672c'));
+  assert.ok(fs.existsSync(path.join(dir, 'examples', 'sub', 'x.wav')));
+  assert.equal(c(dir), fingerprint(dir));
 });
 
 test('name.txt, origin.txt and hidden files are not part of a version', () => {
