@@ -15,8 +15,7 @@ const UPRENDER = path.join(ROOT, 'build', process.platform === 'win32' ? 'uprend
 const haveC = fs.existsSync(UPRENDER);
 const c = (dir) => execFileSync(UPRENDER, ['--fingerprint', dir], { encoding: 'utf8' }).trim();
 
-function folder(files) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upfp-'));
+function folder(files, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upfp-'))) {
   for (const [rel, body] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
     fs.writeFileSync(path.join(dir, rel), body);
@@ -40,8 +39,11 @@ test('the C fingerprint matches the Node one', { skip: !haveC && 'build/uprender
 });
 
 test('a folder whose path is not ASCII', { skip: !haveC && 'build/uprender not built (tests/run.sh builds it)' }, () => {
-  const dir = path.join(folder({}), 'Jos\u00e9 \u65e5\u672c');
-  fs.cpSync(folder(BASE), dir, { recursive: true });
+  // Written in place, not copied: copied with fs.cpSync, this failed on GitHub's Windows runner (Node 22)
+  // but not locally (Node 25). On the same runner uprender read a folder like it made with mkdirSync
+  // (uprender.test.js). The cause wasn't found.
+  const dir = folder(BASE, path.join(folder({}), 'Jos\u00e9 \u65e5\u672c'));
+  assert.ok(fs.existsSync(path.join(dir, 'examples', 'sub', 'x.wav')));
   assert.equal(c(dir), fingerprint(dir));
 });
 
