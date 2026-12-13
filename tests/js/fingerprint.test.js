@@ -39,6 +39,12 @@ test('the C fingerprint matches the Node one', { skip: !haveC && 'build/uprender
   assert.equal(c(def), fingerprint(def));
 });
 
+test('a folder whose path is not ASCII', { skip: !haveC && 'build/uprender not built (tests/run.sh builds it)' }, () => {
+  const dir = path.join(folder({}), 'Jos\u00e9 \u65e5\u672c');
+  fs.cpSync(folder(BASE), dir, { recursive: true });
+  assert.equal(c(dir), fingerprint(dir));
+});
+
 test('name.txt, origin.txt and hidden files are not part of a version', () => {
   const a = fingerprint(folder(BASE));
   assert.equal(fingerprint(folder({ ...BASE, 'name.txt': 'Renamed\n' })), a);

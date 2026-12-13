@@ -44,6 +44,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <locale.h>
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #define MAX_MIDI 4096
 #define MAX_SWAPS 16
@@ -204,7 +209,29 @@ static void usage(void) {
         );
 }
 
+#ifdef _WIN32
+// The arguments in UTF-8, as everywhere else (argv has them in the system's code page, which may
+// not even have the letters), and fopen() told that paths are.
+static char **utf8_args(int *argc) {
+    setlocale(LC_CTYPE, ".UTF-8");
+    wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), argc);
+    if (!wide) return NULL;
+    char **args = calloc((size_t)*argc + 1, sizeof *args);
+    for (int i = 0; args && i < *argc; i++) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, NULL, 0, NULL, NULL);
+        if (!(args[i] = malloc((size_t)n + 1))) return NULL;
+        WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, args[i], n, NULL, NULL);
+    }
+    LocalFree(wide);
+    return args;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    argv = utf8_args(&argc);
+    if (!argv) { fprintf(stderr, "cannot read the arguments\n"); return 3; }
+#endif
     if (argc < 2) { usage(); return 3; }
     const char *path = NULL;
     double sr = 48000; uint32_t frames = 512, blocks = 200, inCh = 2, outCh = 2;
@@ -259,9 +286,12 @@ int main(int argc, char **argv) {
         }
 #ifdef _WIN32
         else if (!strcmp(a, "--transport")) {
-            TransportAt t = {0}; int playing = 0;
-            if (nTransports >= 16 || sscanf(NEXT(), "%u:%d:%lf:%lf:%lf:%lf", &t.block, &playing, &t.bpm, &t.quarters, &t.loopStart, &t.loopEnd) < 4) { fprintf(stderr, "bad --transport\n"); return 3; }
-            t.playing = playing != 0; transports[nTransports++] = t;
+            TransportAt t = {0}; int playing = 0, n = 0, m = 0;
+            const char *spec = NEXT();
+            bool ok = nTransports < 16 && sscanf(spec, "%u:%d:%lf:%lf%n", &t.block, &playing, &t.bpm, &t.quarters, &n) == 4;
+            if (ok && spec[n]) { ok = sscanf(spec + n, ":%lf:%lf%n", &t.loopStart, &t.loopEnd, &m) == 2; n += m; }
+            if (!ok || spec[n] || (playing != 0 && playing != 1)) { fprintf(stderr, "bad --transport\n"); return 3; }
+            t.playing = playing; transports[nTransports++] = t;
         }
 #endif
         else if (!strcmp(a, "--inject")) {   // <block>:<hex>, the UI's path: JSEngineQueueMIDI, delivered at frame 0
@@ -404,9 +434,11 @@ int main(int argc, char **argv) {
         // process
 #ifdef _WIN32
         if (b > 0 && now.playing) {
-            bool inLoop = now.quarters < now.loopEnd;
+            double loop = now.loopEnd - now.loopStart;
+            bool inLoop = now.loopEnd != 0 && loop > 0 && now.quarters < now.loopEnd;
             now.quarters += now.bpm / 60.0 * frames / sr;
-            if (inLoop && now.quarters >= now.loopEnd) now.quarters -= now.loopEnd - now.loopStart;
+            // A block can be longer than the loop.
+            if (inLoop && now.quarters >= now.loopEnd) now.quarters = now.loopStart + fmod(now.quarters - now.loopStart, loop);
         }
         for (uint32_t t = 0; t < nTransports; t++) if (transports[t].block == b) now = transports[t];
         JSEngineSetTransport(e, now.playing, now.bpm, now.quarters, now.loopStart, now.loopEnd);

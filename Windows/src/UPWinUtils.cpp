@@ -13,9 +13,11 @@
 #include <dpapi.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -113,18 +115,28 @@ bool moveIntoPlace(const std::filesystem::path& from, const std::filesystem::pat
     return true;
 }
 
-bool readWholeFile(const std::filesystem::path& p, std::string& out) {
+bool readWholeFile(const std::filesystem::path& p, std::string& out, uint64_t maxBytes) {
     out.clear();
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
+    // Closed also when an allocation below throws
+    const std::unique_ptr<void, decltype(&CloseHandle)> owner(h, &CloseHandle);
     LARGE_INTEGER size{};
-    if (GetFileSizeEx(h, &size)) out.reserve(static_cast<size_t>(size.QuadPart));
+    if (GetFileSizeEx(h, &size)) {
+        if (static_cast<uint64_t>(size.QuadPart) > maxBytes) return false;
+        out.reserve(static_cast<size_t>(size.QuadPart));
+    }
     std::vector<char> piece(256 * 1024);
     DWORD got = 0;
     BOOL ok = TRUE;
-    while ((ok = ReadFile(h, piece.data(), static_cast<DWORD>(piece.size()), &got, nullptr)) && got > 0) out.append(piece.data(), got);
-    CloseHandle(h);
+    while ((ok = ReadFile(h, piece.data(), static_cast<DWORD>(piece.size()), &got, nullptr)) && got > 0) {
+        if (got > maxBytes - out.size()) {  // it grew since it was opened
+            ok = FALSE;
+            break;
+        }
+        out.append(piece.data(), got);
+    }
     if (!ok) out.clear();
     return ok;
 }
@@ -226,14 +238,14 @@ std::string base64Encode(const uint8_t* data, size_t len) {
 }
 
 std::vector<uint8_t> base64Decode(const std::string& s) {
-    static int8_t dec[256];
-    static bool init = false;
-    if (!init) {
-        std::memset(dec, -1, sizeof dec);
+    // Made once, before any thread can read it: the chat's worker and the window may decode at the same time.
+    static const std::array<int8_t, 256> dec = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
         const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; i++) dec[(unsigned char)kTbl[i]] = (int8_t)i;
-        init = true;
-    }
+        for (int i = 0; i < 64; i++) t[(unsigned char)kTbl[i]] = (int8_t)i;
+        return t;
+    }();
     std::vector<uint8_t> out;
     out.reserve((s.size() * 3) / 4);
     uint32_t val = 0;

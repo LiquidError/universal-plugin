@@ -157,9 +157,9 @@ pub fn cb_media_request(
     }
     let Some(name) = arg_string(scope, args.get(0)) else { return };
     if let Ok(mut st) = e.status.lock() {
-        if !st.media_requests.iter().any(|s| s == &name)
-            && st.media_requests.len() < JSE_MEDIA_MAX_REQUESTS
-        {
+        // runtime.js asks once per name. A cap all the same, for a patch that makes up names in a loop:
+        // the list is scanned under the status lock and the host queues a decode for each.
+        if st.media_requests.len() < 1024 && !st.media_requests.iter().any(|s| s == &name) {
             st.media_requests.push(name);
         }
     }

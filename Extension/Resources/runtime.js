@@ -72,6 +72,11 @@
     begin() {
       this.compileCount++; paramCount = 0; paramHandles.length = 0; probeCount = 0; this.signals.length = 0; this.midiTransforms.length = 0;
       prevParams = thisParams; thisParams = new Map();   // handles by name: see param()
+      // The library's Signal.collect() target. A compile stopped by the time limit inside it (a
+      // Voice's constructor) runs no finally, so the next compile's top-level signals would go
+      // into that list, never swept. (Found by name, like scopes() in keep(): any library version.
+      // The try: a library that threw before its declaration leaves the name uninitialized.)
+      try { if (typeof signalCollector !== 'undefined') signalCollector = null; } catch (e) {}
     },
     // Before begin(): remembers the version that runs. Calling the result after a failed compile
     // puts back what begin(), collect() and param() changed, so that version goes on as it was.
@@ -81,7 +86,12 @@
       const fields = paramHandles.map(p => [p, Object.assign({}, p)]);
       const hooks = this.hooks, mode = frameMode, params = paramCount, probes = probeCount;
       const prev = prevParams, byName = new Map(thisParams);
+      // The library's list of scopes: it starts a new one at the first scopes() of a compile, so it
+      // is asked for again afterwards. (Found by name: that works for every version of the library.)
+      const scopes = () => { try { const l = g.scopes(); return Array.isArray(l) ? l : []; } catch (e) { return []; } };
+      const watched = scopes().slice();
       return () => {
+        lists.push([scopes(), watched]);
         for (const [l, was] of lists) { l.length = 0; for (const x of was) l.push(x); }
         for (const [p, was] of fields) Object.assign(p, was);
         this.hooks = hooks; frameMode = mode; paramCount = params; probeCount = probes;

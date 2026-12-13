@@ -1,5 +1,5 @@
 // Native C++ unit tests for Windows port modules:
-// UPWinUtils, UPMediaCodec, UPFileSyncWin, UPUnsavedEdits, UPMidiBlock, UPHttpClient, UPControlServer.
+// UPWinUtils, UPMediaCodec, UPFileSyncWin, UPUnsavedEdits, UPMidiBlock, UPHttpClient, UPControlServer, UPAISession.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -7,19 +7,24 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winioctl.h>
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "UPAISession.h"
 #include "UPControlServer.h"
 #include "UPFileSyncWin.h"
 #include "UPHttpClient.h"
@@ -110,6 +115,33 @@ static void testWinUtils() {
     CHECK(up::dpapiDecryptFromBase64(enc, dec) && dec == secret, "DPAPI decrypts exact secret");
     std::string badDec;
     CHECK(!up::dpapiDecryptFromBase64("not-valid-dpapi-blob!!!", badDec), "DPAPI rejects corrupt blob");
+
+    const fs::path dir = makeTempDir("up-read");
+    const fs::path small = dir / "small.txt";
+    std::ofstream(small, std::ios::binary) << "12345";
+    std::string got;
+    CHECK(up::readWholeFile(small, got, 5) && got == "12345" && !up::readWholeFile(small, got, 4) && got.empty(),
+          "readWholeFile keeps to its limit");
+    // 8 TB that take no room, more than any memory: reading it throws, and the file must be closed after that
+    const fs::path huge = dir / "huge.js";
+    HANDLE h = CreateFileW(huge.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    DWORD unused = 0;
+    LARGE_INTEGER end{};
+    end.QuadPart = 1LL << 43;
+    const bool sparse = h != INVALID_HANDLE_VALUE && DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &unused, nullptr) &&
+                        SetFilePointerEx(h, end, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    bool threw = false;
+    try {
+        up::readWholeFile(huge, got);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    HANDLE alone = CreateFileW(huge.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);  // only if nothing has it open
+    CHECK(sparse && threw && alone != INVALID_HANDLE_VALUE, "readWholeFile closes the file when it can't hold it");
+    if (alone != INVALID_HANDLE_VALUE) CloseHandle(alone);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 static void write10ChannelFloatWav(const fs::path& p, uint32_t frames, uint32_t sampleRate) {
@@ -154,14 +186,20 @@ static void testMediaCodec() {
     write10ChannelFloatWav(wav10, 16, 48000);
     up::MediaBuffer buf;
     std::string err;
-    CHECK(up::decodeAudioFile(wav10, buf, err), "decode 10-channel WAV succeeds");
-    CHECK(buf.channels.size() == 8 && buf.frames == 16 && buf.sampleRate == 48000.0, "clamps to 8 channels, 16 frames");
+    const bool decoded10 = up::decodeAudioFile(wav10, buf, err);
+    CHECK(decoded10, "decode 10-channel WAV succeeds");
+    const auto shaped = [](const up::MediaBuffer& b, size_t channels, uint32_t frames) {  // before any sample is read
+        if (b.channels.size() != channels || b.frames != frames) return false;
+        for (const auto& c : b.channels) if (c.size() < frames) return false;
+        return true;
+    };
+    CHECK(decoded10 && shaped(buf, 8, 16) && buf.sampleRate == 48000.0, "clamps to 8 channels, 16 frames");
 
-    bool strideOk = true;
+    bool strideOk = decoded10 && shaped(buf, 8, 16);
     for (uint32_t i = 0; i < 16 && strideOk; ++i) {
         for (size_t c = 0; c < 8; ++c) {
             float want = static_cast<float>(c) * 0.1f + static_cast<float>(i) * 0.001f;
-            if (std::fabs(buf.channels[c][i] - want) > 1e-5f) {
+            if (!(std::fabs(buf.channels[c][i] - want) <= 1e-5f)) {  // NaN fails too
                 strideOk = false;
                 break;
             }
@@ -177,8 +215,15 @@ static void testMediaCodec() {
     };
     CHECK(up::encodeFloatWavFile(wavOut, stereo, 4, 44100.0, err), "encodeFloatWavFile succeeds");
     up::MediaBuffer rt;
-    CHECK(up::decodeAudioFile(wavOut, rt, err), "decode roundtrip WAV succeeds");
-    CHECK(rt.channels.size() == 2 && rt.frames == 4 && rt.sampleRate == 44100.0, "roundtrip metadata matches");
+    const bool decodedRt = up::decodeAudioFile(wavOut, rt, err);
+    CHECK(decodedRt, "decode roundtrip WAV succeeds");
+    CHECK(decodedRt && shaped(rt, 2, 4) && rt.sampleRate == 44100.0, "roundtrip metadata matches");
+    std::ifstream written(wavOut, std::ios::binary);
+    std::string wavBytes((std::istreambuf_iterator<char>(written)), std::istreambuf_iterator<char>());
+    written.close();
+    const auto le32 = [&](size_t at) { uint32_t v = 0; std::memcpy(&v, wavBytes.data() + at, 4); return v; };
+    CHECK(wavBytes.size() == 44 + 32 && le32(4) == 36 + 32 && wavBytes.compare(36, 4, "data") == 0 && le32(40) == 32,
+          "a written WAV's header gives its sizes");
 
     // 3. 16-bit big-endian stereo AIFF decode (Ableton Core Library / Factory Packs format)
     fs::path aiffPath = tmp / "ableton_sample.aif";
@@ -201,12 +246,14 @@ static void testMediaCodec() {
         for (int16_t s : samples) putBE16(static_cast<uint16_t>(s));
     }
     up::MediaBuffer aifBuf;
-    CHECK(up::decodeAudioFile(aiffPath, aifBuf, err), "decode 16-bit stereo AIFF succeeds");
-    CHECK(aifBuf.channels.size() == 2 && aifBuf.frames == 4 && std::fabs(aifBuf.sampleRate - 44100.0) < 1.0,
-          "AIFF metadata (2ch, 4 frames, 44100 Hz) matches");
-    CHECK(std::fabs(aifBuf.channels[0][0] - 0.5f) < 1e-3f && std::fabs(aifBuf.channels[1][0] + 0.5f) < 1e-3f,
+    const bool decodedAif = up::decodeAudioFile(aiffPath, aifBuf, err);
+    CHECK(decodedAif, "decode 16-bit stereo AIFF succeeds");
+    const bool aifShaped = decodedAif && shaped(aifBuf, 2, 4);
+    CHECK(aifShaped && std::fabs(aifBuf.sampleRate - 44100.0) < 1.0, "AIFF metadata (2ch, 4 frames, 44100 Hz) matches");
+    CHECK(aifShaped && std::fabs(aifBuf.channels[0][0] - 0.5f) < 1e-3f && std::fabs(aifBuf.channels[1][0] + 0.5f) < 1e-3f,
           "AIFF big-endian 16-bit PCM values decoded accurately");
-    CHECK(std::fabs(rt.channels[0][1] - (-0.5f)) < 1e-5f && std::fabs(rt.channels[1][3] - 1.0f) < 1e-5f, "roundtrip samples match");
+    CHECK(decodedRt && shaped(rt, 2, 4) && std::fabs(rt.channels[0][1] - (-0.5f)) < 1e-5f && std::fabs(rt.channels[1][3] - 1.0f) < 1e-5f,
+          "roundtrip samples match");
     CHECK(!up::isAbletonProtectedAif(aiffPath), "plain AIFF is not marked protected");
 
     // 4. Live Pack protection. Real Factory Packs files carry FVER, a top-level 'able'
@@ -254,6 +301,28 @@ static void testMediaCodec() {
     CHECK(up::decodeAudioFile(plainAifcPath, protBuf, err) && protBuf.frames == 1,
           "plain AIFC with a large leading chunk decodes");
 
+    fs::path ableAfterPath = tmp / "pack_able_after_comm.aif";  // a plain COMM, then an 'able' chunk
+    writeAifc(ableAfterPath, "JUNK", 4, "NONE");
+    std::ofstream(ableAfterPath, std::ios::binary | std::ios::app).write("able\0\0\0\4xxxx", 12);
+    CHECK(up::isAbletonProtectedAif(ableAfterPath), "an 'able' chunk after an ordinary COMM marks the file protected");
+
+    fs::path alawPath = tmp / "alaw.aif";  // the one frame's two samples become 0xD5 and 0x55
+    writeAifc(alawPath, "JUNK", 4, "alaw");
+    {
+        std::fstream f(alawPath, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(-4, std::ios::end);
+        f.write("\xD5\x55", 2);
+    }
+    up::MediaBuffer alaw;
+    CHECK(up::decodeAudioFile(alawPath, alaw, err) && shaped(alaw, 2, 1) && std::fabs(alaw.channels[0][0] - 8 / 32768.0f) < 1e-7f &&
+              std::fabs(alaw.channels[1][0] + 8 / 32768.0f) < 1e-7f,
+          "A-law samples have the right sign");
+
+    fs::path flacPath = tmp / "not_flac.aif";  // tagged FLAC, holds PCM bytes
+    writeAifc(flacPath, "JUNK", 4, "FLAC");
+    err.clear();
+    CHECK(!up::decodeAudioFile(flacPath, protBuf, err), "an AIFC whose FLAC can't be decoded isn't read as PCM");
+
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
@@ -290,6 +359,12 @@ static void testMediaLimits() {
     err.clear();
     CHECK(!up::decodeAudioFile(mp3("long.mp3", 64 * 1024 * 1024 / 1152 + 50), buf, err) && err.find("too long") != std::string::npos,
           "a small file that unpacks to hours is refused (" + err + ")");
+    const fs::path longest = dir / "longest.wav";  // as long as the plug-in writes one: 64M samples
+    CHECK(up::encodeFloatWavFile(longest, {{0.5f}}, 64 * 1024 * 1024, 48000, err) && up::decodeAudioFile(longest, buf, err) &&
+              buf.frames == 64 * 1024 * 1024 && buf.channels[0][0] == 0.5f,
+          "the longest WAV the plug-in writes can be read back (" + err + ")");
+    buf = {};
+    fs::remove(longest);
     const fs::path out = dir / "held.wav";
     std::vector<std::vector<float>> one{{0.5f, 0.25f}};
     CHECK(up::encodeFloatWavFile(out, one, 2, 48000, err) && up::decodeAudioFile(out, buf, err) && buf.frames == 2, "writes a WAV");
@@ -370,18 +445,32 @@ static void testFileSyncSecurity() {
     sync.setLibraryRef(up::LibraryRef{newId, ""});
     CHECK(sync.library().editable, "user library is editable");
     CHECK(sync.writePatch("examples/custom.js", "// Custom\n"), "writePatch allows examples/ on editable library");
+
+    // A patch whose name is the library's history folder (Windows ignores case) keeps its versions apart
+    std::string clash = "Library-" + newId + ".js";
+    for (auto& c : clash) if (c >= 'a' && c <= 'f') c = char(c - 'a' + 'A');
+    CHECK(sync.createPatch(clash, "// patch\n"), "a patch named like the library's history");
+    sync.setLinkedPatch(clash);
+    CHECK(!sync.snapshotLibrary().empty() && !sync.snapshotPatch(clash).empty(), "both are copied to history");
+    const auto libVersions = sync.versionsForFile("library"), patchVersions = sync.versionsForFile("patch");
+    std::string libVersion, patchVersion;
+    CHECK(libVersions.size() == 1 && patchVersions.size() == 1 && sync.readVersion("library", libVersions[0], libVersion) &&
+              libVersion == sync.readLibrary() && sync.readVersion("patch", patchVersions[0], patchVersion) && patchVersion == "// patch\n",
+          "the library's versions and the patch's are kept apart");
+    sync.setLinkedPatch("");
+
     CHECK(sync.renameLibrary(newId, "My Renamed Lab"), "renameLibrary succeeds on valid UUID");
     CHECK(sync.deleteLibrary(newId), "deleteLibrary succeeds on valid UUID");
 
-    // Backup must exist under backups/deleted libraries/
+    // The whole library is under backups/deleted libraries/, and nothing of it where it was
     bool hasBackup = false;
     fs::path backupsDir = userRoot / "backups" / "deleted libraries";
     if (fs::exists(backupsDir)) {
         for (const auto& entry : fs::directory_iterator(backupsDir)) {
-            if (entry.is_directory()) hasBackup = true;
+            if (entry.is_directory() && fs::exists(entry.path() / "library.js") && fs::exists(entry.path() / "examples" / "custom.js")) hasBackup = true;
         }
     }
-    CHECK(hasBackup, "deleteLibrary writes backup before removal");
+    CHECK(hasBackup && !fs::exists(userRoot / "libraries" / newId), "deleteLibrary moves the whole library to the backups");
 
     std::error_code ec;
     fs::remove_all(tmp, ec);
@@ -435,6 +524,31 @@ static void testFileSyncFailures() {
     fs::remove(file, ec);
     poll();
     CHECK(removed == 1, "a deleted patch file is reported");
+
+    // The text the caller read is the baseline; without one, the first poll that reads the file reports it.
+    up::FileSyncWin::writeTextFile(file, "// read\r\n");
+    seen.clear();
+    sync.setLinkedPatch("Mine.js", std::string("// read\r\n"));
+    sync.pollChanges(0);
+    CHECK(seen.empty(), "the text the caller read isn't reported again");
+    sync.setLinkedPatch("Mine.js", std::nullopt);
+    sync.pollChanges(0);
+    CHECK(seen == "// read\n", "a file the caller couldn't read is reported at the first poll that can");
+    seen = "none";
+    sync.setLinkedPatch("Mine.js", std::string("// before\n"));
+    sync.pollChanges(0);
+    CHECK(seen == "// read\n", "an edit made since the caller read it is reported");
+    up::FileSyncWin::writeTextFile(file, "");
+    seen = "none";
+    sync.setLinkedPatch("Mine.js", std::nullopt);
+    sync.pollChanges(0);
+    CHECK(seen.empty(), "an empty file is reported too");
+    seen = "none";
+    sync.setLinkedPatch("Mine.js");
+    sync.pollChanges(0);
+    CHECK(seen == "none" && removed == 1, "linking reads the file itself when it isn't given the text");
+    sync.setLinkedPatch("");
+    fs::remove(file, ec);
 
     size_t left = 0;
     for (const auto& e : fs::recursive_directory_iterator(root, ec)) left += e.path().extension() == L".tmp";
@@ -511,15 +625,57 @@ static void testMidiBlock() {
     block.add(300, on, 3);
     block.add(10, on, 3);
     block.add(10, off, 3);
-    block.flush(push);
-    CHECK(order == "0:224 10:144 10:128 300:176 300:144 ", "MIDI comes out in time order, and in the order it came at the same time");
+    block.sort();
+    block.take(300, 256, push);
+    CHECK(order == "0:224 10:144 10:128 ", "MIDI comes out in time order, and in the order it came at the same time");
     order.clear();
-    block.flush(push);
-    CHECK(order.empty(), "a flushed block is empty");
-    for (int i = 0; i < 600; i++) block.add(0, on, 3);
-    int n = 0;
-    block.flush([&](uint32_t, const uint8_t*, uint32_t) { n++; });
-    CHECK(n == 512, "too much MIDI is dropped, not written past the end");
+    block.take(UINT32_MAX, 256, push);
+    CHECK(order == "300:176 300:144 ", "what comes later waits for its part of the block");
+    order.clear();
+    block.take(UINT32_MAX, 256, push);
+    CHECK(order.empty(), "each event is taken once");
+
+    // More than the engine takes: a note and its end, in the middle of a controller's 256 points.
+    block.clear();
+    for (uint32_t i = 1; i <= 256; i++) {
+        const uint8_t point[3] = {176, 1, uint8_t(i & 127)};
+        block.add(i, point, 3);
+    }
+    const uint8_t pedal[3] = {176, 64, 127};
+    block.add(1, pedal, 3);
+    block.add(0, on, 3);
+    block.add(300, off, 3);
+    block.sort();
+    int ons = 0, offs = 0, pedals = 0, points = 0, last = -1;
+    bool inOrder = true;
+    uint32_t before = 0;
+    block.take(UINT32_MAX, 200, [&](uint32_t offset, const uint8_t* bytes, uint32_t) {
+        inOrder = inOrder && offset >= before;
+        before = offset;
+        if (bytes[0] == 144) ons++;
+        else if (bytes[0] == 128) offs++;
+        else if (bytes[1] == 64) pedals++;
+        else { points++; last = bytes[2]; }
+    });
+    CHECK(ons == 1 && offs == 1, "notes stay when there is more MIDI than the engine takes");
+    CHECK(pedals == 1 && last == 0, "and so does each controller's last value");
+    CHECK(ons + offs + pedals + points == 200 && inOrder, "the rest fills the room, in time order");
+
+    block.clear();
+    for (int i = 0; i < 300; i++) block.add(0, on, 3);
+    for (int i = 0; i < 100; i++) block.add(1, off, 3);
+    block.sort();
+    ons = offs = 0;
+    block.take(UINT32_MAX, 150, [&](uint32_t, const uint8_t* bytes, uint32_t) { (bytes[0] == 144 ? ons : offs)++; });
+    CHECK(offs == 100 && ons == 50, "among notes, the ends of them stay");
+
+    block.clear();
+    for (int i = 0; i < 5000; i++) block.add(0, cc, 3);
+    block.add(5, off, 3);
+    block.sort();
+    ons = offs = points = 0;
+    block.take(UINT32_MAX, 10000, [&](uint32_t, const uint8_t* bytes, uint32_t) { (bytes[0] == 128 ? offs : points)++; });
+    CHECK(offs == 1 && points == 2047, "a full block still has a place for a note, and nothing is written past the end");
 }
 
 // Answers one request with `reply`, then holds the connection open until the client leaves.
@@ -540,8 +696,22 @@ struct OneShotServer {
         int len = sizeof a;
         getsockname(listener, reinterpret_cast<sockaddr*>(&a), &len);
         port = ntohs(a.sin_port);
-        thread = std::thread([this, reply = std::move(reply), closes] {
-            SOCKET c = accept(listener, nullptr, nullptr);
+        u_long nonBlocking = 1, blocking = 0;
+        ioctlsocket(listener, FIONBIO, &nonBlocking);
+        thread = std::thread([this, reply = std::move(reply), closes, blocking]() mutable {
+            // Waits for the client a little at a time, and closes the listener itself: closing it from another
+            // thread while accept() uses it isn't allowed.
+            SOCKET c = INVALID_SOCKET;
+            while (c == INVALID_SOCKET && !over) {
+                fd_set waiting;
+                FD_ZERO(&waiting);
+                FD_SET(listener, &waiting);
+                timeval wait{0, 50 * 1000};
+                if (select(0, &waiting, nullptr, nullptr, &wait) > 0) c = accept(listener, nullptr, nullptr);
+            }
+            closesocket(listener);
+            if (c == INVALID_SOCKET) return;
+            ioctlsocket(c, FIONBIO, &blocking);
             char buf[4096];
             std::string got;
             while (got.find("\r\n\r\nbody") == std::string::npos) {
@@ -555,8 +725,7 @@ struct OneShotServer {
         });
     }
     ~OneShotServer() {
-        over = true;
-        closesocket(listener);  // ends accept() when the client never came
+        over = true;  // ends the wait when the client never came
         thread.join();
     }
     // WinHTTP can keep a connection open for a while after its request was closed.
@@ -591,6 +760,11 @@ static void testHttpClient() {
         OneShotServer s("HTTP/1.1 400 Bad Request\r\nContent-Length: 5\r\n\r\nwrong", true);
         auto r = post(s.port);
         CHECK(!r.ok && r.statusCode == 400 && r.errorBody == "wrong", "keeps the body of an error");
+    }
+    {
+        OneShotServer s("HTTP/1.1 201 Created\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: one\n\n", true);
+        auto r = post(s.port);
+        CHECK(r.ok && r.statusCode == 201 && got == "one|", "any 2xx answer is read as a stream (" + r.transportError + ")");
     }
     // Stop while nothing has arrived, and while a stream is open
     for (const std::string& reply : {std::string(), head + "data: first\n\n"}) {
@@ -662,17 +836,29 @@ static void testControlServerStops() {
     up::ControlTarget target;
     target.id = "slow";
     target.getSummary = []() { return nlohmann::json::object(); };
-    for (int round = 0; round < 3; round++) {
-        srv.registerTarget(target.id, target);
-        const uint16_t port = srv.port();
-        CHECK(port != 0, "the server starts again");
+    // Half a request, or INVALID_SOCKET when it couldn't be sent
+    const auto halfRequest = [](uint16_t port) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a.sin_port = htons(port);
-        connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a);
-        send(s, "GET /", 5, 0);
+        if (s != INVALID_SOCKET && (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || send(s, "GET /", 5, 0) != 5)) {
+            closesocket(s);
+            s = INVALID_SOCKET;
+        }
+        return s;
+    };
+    for (int round = 0; round < 3; round++) {
+        srv.registerTarget(target.id, target);
+        const uint16_t port = srv.port();
+        CHECK(port != 0, "the server starts again");
+        SOCKET s = halfRequest(port);
+        if (s == INVALID_SOCKET) {  // a server with no client would stop at once, and prove nothing
+            CHECK(false, "the test's client sends half a request");
+            srv.unregisterTarget(target.id);
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         const auto t0 = std::chrono::steady_clock::now();
         srv.unregisterTarget(target.id);
@@ -684,19 +870,13 @@ static void testControlServerStops() {
     // Left alone, such a client is let go after a while, and one without valid text doesn't end the server.
     target.getSummary = []() { return nlohmann::json{{"name", "caf\xE9"}}; };
     srv.registerTarget(target.id, target);
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(srv.port());
-    connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a);
-    send(s, "GET /", 5, 0);
+    SOCKET s = halfRequest(srv.port());
     DWORD patience = 15000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&patience), sizeof patience);
     char answer[256];
-    const int n = recv(s, answer, sizeof answer, 0);
-    CHECK(n >= 0 || WSAGetLastError() != WSAETIMEDOUT, "a client that stops halfway is let go");
-    closesocket(s);
+    const int n = s == INVALID_SOCKET ? -1 : recv(s, answer, sizeof answer, 0);
+    CHECK(s != INVALID_SOCKET && (n >= 0 || WSAGetLastError() != WSAETIMEDOUT), "a client that stops halfway is let go");
+    if (s != INVALID_SOCKET) closesocket(s);
     const std::string head = " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(srv.port()) + "\r\nAuthorization: Bearer " + srv.authToken() + "\r\n\r\n";
     rawLoopbackHttp(srv.port(), "GET /instances" + head);
     CHECK(rawLoopbackHttp(srv.port(), "GET /health" + head).find("200 OK") != std::string::npos, "the server lives on after text JSON can't hold");
@@ -751,6 +931,11 @@ static void testControlServerSecurity() {
     CHECK(!up::ControlServer::validateSecurityHeaders(postNoJson, port, token, errCode, errMsg) && errCode == 415,
           "rejects POST without application/json with 415");
 
+    up::HttpRequest postMentionsJson = postNoJson;
+    postMentionsJson.contentType = "text/plain; note=application/json";
+    CHECK(!up::ControlServer::validateSecurityHeaders(postMentionsJson, port, token, errCode, errMsg) && errCode == 415,
+          "rejects a POST whose type only mentions application/json");
+
     up::HttpRequest postJson = postNoJson;
     postJson.contentType = "application/json; charset=utf-8";
     CHECK(up::ControlServer::validateSecurityHeaders(postJson, port, token, errCode, errMsg),
@@ -787,6 +972,77 @@ static void testControlServerSecurity() {
 
     srv.unregisterTarget(target.id);
     CHECK(srv.port() == 0, "ControlServer stops cleanly after last target unregisters");
+}
+
+// A turn of the project loaded before says nothing in the chat of the one loaded now, except that the session
+// is free again. No request is sent: the turn is stopped before it would send one.
+static void testAISessionTurnEvents() {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered = false, release = false;
+    std::vector<nlohmann::json> events;
+    up::AISessionHost host;
+    host.emitEvent = [&](const nlohmann::json& ev) {
+        std::lock_guard<std::mutex> lk(mu);
+        events.push_back(ev);
+    };
+    host.forgetReads = [&] {  // the turn's first step: it waits here until the test lets it go on
+        std::unique_lock<std::mutex> lk(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return release; });
+    };
+    for (const bool restore : {true, false}) {
+        up::AISession ai(host, "", "");
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            events.clear();
+            entered = release = false;
+        }
+        ai.sendPrompt("hello");
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
+        if (restore) ai.restoreState("");
+        else ai.cancel();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+        ai.stop();
+        std::lock_guard<std::mutex> lk(mu);
+        if (restore) {
+            CHECK(events.size() == 1 && events[0].value("ev", "") == "state" && events[0].value("busy", true) == false,
+                  "a turn whose chat was replaced only says that the session is free (" + nlohmann::json(events).dump() + ")");
+        } else {
+            const std::string last = events.empty() ? "" : events.back().value("ev", "");
+            CHECK(last == "turnEnd" || last == "error", "a stopped turn of the chat that is shown still ends in it (" + last + ")");
+        }
+    }
+}
+
+// Effort is in every request, shown thinking or not
+static void testAISessionEffort() {
+    using up::AISession;
+    const auto quiet = AISession::claudeRequestOptions("claude-sonnet-5-5", "low", false);
+    CHECK(quiet.dump() == R"({"output_config":{"effort":"low"}})", "effort is sent without thinking (" + quiet.dump() + ")");
+    const auto shown = AISession::claudeRequestOptions("claude-opus-5-5", "high", true);
+    CHECK(shown.value("output_config", nlohmann::json()).value("effort", "") == "high" && shown.contains("thinking"),
+          "effort and the thinking block together");
+    const auto haiku = AISession::claudeRequestOptions("claude-haiku-5-5", "medium", true);
+    CHECK(haiku.contains("output_config") && !haiku.contains("thinking"), "Haiku gets effort and no thinking block");
+    CHECK(AISession::claudeRequestOptions("claude-sonnet-5-5", "low", false, false).empty(), "a refused output_config isn't sent again");
+    const auto gemQuiet = AISession::geminiThinkingConfig("low", false), gemShown = AISession::geminiThinkingConfig("high", true);
+    CHECK(gemQuiet.dump() == R"({"thinkingBudget":2048})" && gemShown.value("thinkingBudget", 0) == 10240 &&
+              gemShown.value("includeThoughts", false),
+          "Gemini's budget follows effort, its thoughts only when shown (" + gemQuiet.dump() + ")");
+
+    up::AISessionHost host;
+    AISession ai(host, "", "");
+    ai.setSettings("claude-opus-5-5", "xhigh", false);
+    CHECK(ai.stateForPage().value("effort", "") == "xhigh", "extra high, which Classic offers, is kept");
 }
 
 static void testUnsavedEdits() {
@@ -831,6 +1087,8 @@ int main() {
     testHttpClient();
     testControlServerSecurity();
     testControlServerStops();
+    testAISessionTurnEvents();
+    testAISessionEffort();
 
     std::cout << "up_win_tests: " << gPass << " passed, " << gFail << " failed\n";
     return gFail == 0 ? 0 : 1;

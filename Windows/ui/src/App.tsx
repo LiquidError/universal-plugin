@@ -60,13 +60,13 @@ export default function App() {
     ? "power-led"
     : "power-led idle";
 
+  // A refused load leaves the patch as it was, so nothing follows it: the status says why.
+  const loadThen = async (load: PatchLoad, then: () => void) => {
+    if (await loadPatch(load)) then();
+  };
   const askThenLoad = (load: PatchLoad, then: () => void = () => {}) => {
-    if (loadReplacesOwnPatch(load)) {
-      setAsking({ load, then });
-    } else {
-      loadPatch(load);
-      then();
-    }
+    if (loadReplacesOwnPatch(load)) setAsking({ load, then });
+    else void loadThen(load, then);
   };
 
   return (
@@ -226,8 +226,7 @@ export default function App() {
           onKeep={() => setAsking(null)}
           onReplace={() => {
             setAsking(null);
-            loadPatch(asking.load);
-            asking.then();
+            void loadThen(asking.load, asking.then);
           }}
         >
           <strong>{title.split(" — ")[0]}</strong> is loaded now. <strong>{asking.load.title}</strong> would take

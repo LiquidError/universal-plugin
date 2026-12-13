@@ -74,18 +74,20 @@ public:
 
     HINTERNET handle() const { return request_; }
 
-    // Waits for the step `started` began. False when it failed or was cancelled.
-    bool finish(BOOL started, const HttpCancelToken& cancel) {
+    // Waits for the step `started` began: 0, its WinHTTP error, or ERROR_CANCELLED. A cancel can wake the wait
+    // before WinHTTP is done with the step, and its callback may then still write `error_`, so it isn't read.
+    DWORD finish(BOOL started, const HttpCancelToken& cancel) {
         if (!started) {
-            error = GetLastError();
-            return false;
+            const DWORD e = GetLastError();
+            return e ? e : ERROR_GEN_FAILURE;
         }
         HANDLE events[2] = {cancel.event(), step_};
-        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return false;
-        return error == 0;
+        const DWORD woke = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        if (woke == WAIT_OBJECT_0) return ERROR_CANCELLED;
+        if (woke != WAIT_OBJECT_0 + 1) return GetLastError();
+        return error_;
     }
 
-    DWORD error = 0;  // of the last step
     DWORD bytes = 0;  // available or read
 
 private:
@@ -103,7 +105,7 @@ private:
             case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
                 break;
             case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
-                self->error = static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
+                self->error_ = static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
                 break;
             case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
                 SetEvent(self->closed_);
@@ -115,6 +117,7 @@ private:
     }
 
     HANDLE step_, closed_;
+    DWORD error_ = 0;  // of the last step
     HINTERNET session_ = nullptr, connect_ = nullptr, request_ = nullptr;
 };
 
@@ -135,6 +138,7 @@ HttpSSEResult winHttpPostSSE(
         res.transportError = cancelToken.isCancelled() ? "cancelled" : what;
         return res;
     };
+    if (!cancelToken.event()) return failed("CreateEvent failed");  // it couldn't be stopped
     if (cancelToken.isCancelled()) return failed("");
 
     char chunk[8192];  // declared first: the request may write to it until it's closed
@@ -145,32 +149,32 @@ HttpSSEResult winHttpPostSSE(
         WinHttpAddRequestHeaders(req.handle(), h.c_str(), (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
     }
 
-    if (!req.finish(WinHttpSendRequest(req.handle(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body.data(),
-                                       (DWORD)body.size(), (DWORD)body.size(), reinterpret_cast<DWORD_PTR>(&req)),
-                    cancelToken) ||
-        !req.finish(WinHttpReceiveResponse(req.handle(), nullptr), cancelToken)) {
-        return failed("HTTP request failed (WinHTTP error " + std::to_string(req.error) + ")");
-    }
+    DWORD e = req.finish(WinHttpSendRequest(req.handle(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body.data(),
+                                            (DWORD)body.size(), (DWORD)body.size(), reinterpret_cast<DWORD_PTR>(&req)),
+                         cancelToken);
+    if (!e) e = req.finish(WinHttpReceiveResponse(req.handle(), nullptr), cancelToken);
+    if (e) return failed("HTTP request failed (WinHTTP error " + std::to_string(e) + ")");
 
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
     WinHttpQueryHeaders(req.handle(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     res.statusCode = status;
+    const bool success = status >= 200 && status < 300;
 
     std::string lineBuf;
     while (true) {
-        if (!req.finish(WinHttpQueryDataAvailable(req.handle(), nullptr), cancelToken)) {
-            return failed("stream interrupted (WinHTTP error " + std::to_string(req.error) + ")");
+        if (const DWORD e = req.finish(WinHttpQueryDataAvailable(req.handle(), nullptr), cancelToken)) {
+            return failed("stream interrupted (WinHTTP error " + std::to_string(e) + ")");
         }
         if (req.bytes == 0) break;
-        if (!req.finish(WinHttpReadData(req.handle(), chunk, std::min<DWORD>(req.bytes, sizeof chunk), nullptr), cancelToken)) {
-            return failed("stream read failed (WinHTTP error " + std::to_string(req.error) + ")");
+        if (const DWORD e = req.finish(WinHttpReadData(req.handle(), chunk, std::min<DWORD>(req.bytes, sizeof chunk), nullptr), cancelToken)) {
+            return failed("stream read failed (WinHTTP error " + std::to_string(e) + ")");
         }
         const DWORD got = req.bytes;
         if (got == 0) break;
 
-        if (status != 200) {
+        if (!success) {
             if (res.errorBody.size() < kMaxErrorBodyBytes) {
                 res.errorBody.append(chunk, std::min<size_t>(got, kMaxErrorBodyBytes - res.errorBody.size()));
             }
@@ -194,7 +198,7 @@ HttpSSEResult winHttpPostSSE(
     }
 
     if (cancelToken.isCancelled()) return failed("");
-    res.ok = status == 200;
+    res.ok = success;
     return res;
 }
 

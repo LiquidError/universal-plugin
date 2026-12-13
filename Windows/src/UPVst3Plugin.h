@@ -6,7 +6,7 @@
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 
-#include "JSEngine.h"
+#include "JSEngineWin.h"
 #include "UPFileSyncWin.h"
 #include "UPMidiBlock.h"
 #include "UPUnsavedEdits.h"
@@ -51,6 +51,9 @@ public:
     virtual void onMediaDecoded(const std::string& name, const std::string& err) = 0;
     virtual void onParamDeclsChanged() = 0;
     virtual void onHostLog(const std::string& line) = 0;
+    // These two only from the main thread (pollEngineMaintenance): the view uses them without posting.
+    virtual void onEngineLog(const std::string& text) = 0;
+    virtual void onEngineStatus(const std::string& status, bool isError, const std::string& libraryError) = 0;
     virtual void onChatEvent(const nlohmann::json& ev) = 0;
     virtual std::shared_ptr<UiAgentChannel> uiAgentChannel() { return nullptr; }
 };
@@ -62,6 +65,8 @@ struct SavePatchOptions {
     bool stampLibrary = false;
     // An agent: nothing is saved if the user has typed something it hasn't read.
     std::optional<UnsavedEdits::Reader> writer;
+    // The code an agent's edit was made to, as the editor showed it. Nothing is saved if it's another now.
+    std::optional<std::string> editOf;
 };
 
 // Stable VST3 component UIDs for the 3 Universal Plug-In variants
@@ -150,7 +155,8 @@ public:
     // Before another patch takes the place of one the user made: `current` is that patch as the page
     // holds it, kept in a file and unlinked. False, with the reason, if it must not be replaced.
     bool setPatchAside(const std::string& current, std::string& err);
-    std::string saveLibraryCode(const std::string& code, bool reload, std::optional<UnsavedEdits::Reader> writer = {});
+    std::string saveLibraryCode(const std::string& code, bool reload, std::optional<UnsavedEdits::Reader> writer = {},
+                                const std::optional<std::string>& editOf = {});
     void switchToSourceCode(const std::string& code);
     std::string newPatchSource(const std::string& name, const std::string& kind) const;
     std::string initialSource() const;  // what a new instance starts with
@@ -161,8 +167,8 @@ public:
     void applyLibraryToEngine();
 
     // Parameters & MIDI
-    void setParamFromUI(uint32_t index, float realValue, const std::string& gesture);
-    void queueMidi(uint8_t status, uint8_t d1, uint8_t d2);
+    float setParamFromUI(uint32_t index, float realValue, const std::string& gesture);  // the value it got
+    bool queueMidi(uint8_t status, uint8_t d1, uint8_t d2);  // false: there was no room
     std::string paramDeclsJSON() const;
     nlohmann::json paramDeclsArray() const;
     uint64_t paramDeclsGeneration() const { return declsGen_.load(); }
@@ -170,7 +176,7 @@ public:
 
     // Status, load, heartbeat, logs, media
     double secondsSinceLastRender() const;
-    void pollEngineMaintenance();
+    void pollEngineMaintenance();  // main thread
     void serviceMediaRequests();
     void recordEngineLog(const std::string& line);
     void pushHostLog(const std::string& line);
@@ -178,7 +184,6 @@ public:
     std::string lastStatus() const;
     bool lastIsError() const;
     std::string lastLibraryError() const;
-    void noteEngineStatus(const std::string& status, bool isError, const std::string& libErr);
 
     // Preferences
     static std::string loadThemePref();
@@ -213,8 +218,8 @@ private:
     void mediaWorkerLoop();
     void processIncomingEvents(Steinberg::Vst::ProcessData& data, uint32_t scaleSlot);
     void processAudioChunks(Steinberg::Vst::ProcessData& data, uint32_t totalFrames);
-    uint64_t statusMark();  // before a save, for waitForCompileResult() to tell its status from older ones
-    nlohmann::json waitForCompileResult(uint64_t mark, int waitMs, bool forLibrary);
+    nlohmann::json waitForCompileResult(int waitMs, bool forLibrary);  // of the newest request; not on the main thread
+    nlohmann::json sendMidiFromAgent(const nlohmann::json& body);
     void startMaintenanceTimer();
     void stopMaintenanceTimer();
     static void onMaintenanceTimer(uintptr_t id);
@@ -246,7 +251,7 @@ private:
 
     std::atomic<uint64_t> lastRenderTickMs_{0};
     std::atomic<uint64_t> declsGen_{0};
-    std::atomic<uint64_t> statusSeq_{0};
+    std::atomic<uint64_t> compileNoted_{0};  // the engine's newest finished compile whose results are here
     std::atomic<bool> closing_{false};
     uintptr_t maintenanceTimer_ = 0;
     MidiBlock midiBlock_;  // audio thread
@@ -256,6 +261,7 @@ private:
     UnsavedEdits patchEdits_, libraryEdits_;
     std::string starterCode_;  // set once in initialize()
     bool restored_ = false;    // setState() gave this instance its patch
+    bool restoring_ = false;   // setState() is at work: agents can't save
     JSEParamDecl decls_[JSE_MAX_PARAMS]{};
     std::string declsJSON_ = "[]";
     std::string lastStatus_ = "Waiting for first render\u2026";
@@ -279,9 +285,12 @@ private:
         std::vector<float> right;
         uint32_t frames = 0;
     };
+    std::mutex loadMu_;     // a project restore against a patch link or example load: taken before any other lock
     std::mutex previewMu_;
     std::shared_ptr<PreviewClip> pendingPreview_;
-    std::shared_ptr<PreviewClip> retiredPreview_;
+    // Every clip handed to the audio thread, so that its last reference is never dropped there.
+    std::vector<std::shared_ptr<PreviewClip>> handedPreviews_;
+    void takeFreePreviewsLocked(std::vector<std::shared_ptr<PreviewClip>>& out);
     std::shared_ptr<PreviewClip> activePreview_; // owned by audio thread
     uint32_t previewCursor_ = 0;
     uint64_t seenPreviewGen_ = 0;

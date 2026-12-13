@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -17,6 +17,7 @@ import {
   addCanvasSection,
   addSectionFromTemplate,
   clearSectionBlocks,
+  compileAndPushCanvas,
   mutateSection,
   removeCanvasSection,
   reorderCanvasSection,
@@ -59,6 +60,10 @@ export function SongMapView({
     }
     setRenamingId(null);
   };
+  // Ends the drag under way, if any. The release never arrives once the map is gone.
+  const endDragRef = useRef<() => void>(() => {});
+  useEffect(() => () => endDragRef.current(), []);
+
   const handleDragCard = (e: React.PointerEvent, sec: CanvasSection) => {
     if ((e.target as HTMLElement).closest("button, input, select, .knob")) return;
     e.stopPropagation();
@@ -66,18 +71,32 @@ export function SongMapView({
     const startY = e.clientY;
     const origX = sec.mapX;
     const origY = sec.mapY;
+    let moved = false;
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== e.pointerId) return;
+      moved = true;
       const nx = Math.max(16, Math.round(origX + (ev.clientX - startX)));
       const ny = Math.max(24, Math.round(origY + (ev.clientY - startY)));
       mutateSection(sec.id, (s) => ({ ...s, mapX: nx, mapY: ny }), { compile: false });
     };
-    const onUp = () => {
+    const end = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", end);
+      endDragRef.current = () => {};
+      if (moved) compileAndPushCanvas(false); // the card's place is saved with the canvas
     };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId === e.pointerId) end();
+    };
+    endDragRef.current();
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", end);
+    endDragRef.current = end;
   };
 
   const setQuickParam = (sec: CanvasSection, nodeId: string, param: string, val: number) => {

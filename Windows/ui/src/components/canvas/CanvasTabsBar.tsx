@@ -77,6 +77,7 @@ export function CanvasTabsBar({
   const [draftName, setDraftName] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [leftWidth, setLeftWidth] = useState(800);
+  const [bpmDraft, setBpmDraft] = useState<string | null>(null); // what is typed, until it is a tempo
   const addMenuRef = useRef<HTMLDivElement>(null);
   const tabsLeftRef = useRef<HTMLDivElement>(null);
 
@@ -112,6 +113,12 @@ export function CanvasTabsBar({
       mutateSection(sectionId, (s) => ({ ...s, name: clean }), { compile: true });
     }
     setRenamingId(null);
+  };
+
+  const commitBpm = () => {
+    const typed = Number(bpmDraft);
+    if (bpmDraft?.trim() && Math.round(typed) !== Math.round(doc.bpm)) setCanvasBpm(typed);
+    setBpmDraft(null);
   };
 
   const pickTemplate = (kind: SectionTemplateKind) => {
@@ -223,6 +230,7 @@ export function CanvasTabsBar({
                   ]);
                 }}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return; // the × closes
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     selectCanvasTab(sec.id);
@@ -401,9 +409,19 @@ export function CanvasTabsBar({
             type="number"
             min={65}
             max={180}
-            value={Math.round(doc.bpm * 100) / 100}
+            value={following ? Math.round(doc.bpm * 100) / 100 : (bpmDraft ?? Math.round(doc.bpm * 100) / 100)}
             disabled={following}
-            onChange={(e) => setCanvasBpm(Number(e.target.value) || 124)}
+            onChange={(e) => {
+              setBpmDraft(e.target.value);
+              // Half of a number isn't a tempo yet: 1 and 13 on the way to 130
+              const typed = Number(e.target.value);
+              if (typed >= 65 && typed <= 180) setCanvasBpm(typed);
+            }}
+            onBlur={commitBpm}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitBpm();
+              if (e.key === "Escape") setBpmDraft(null);
+            }}
           />
         </label>
 

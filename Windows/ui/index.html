@@ -48,7 +48,38 @@
       @keyframes upSpin {
         to { transform: rotate(360deg); }
       }
+      .up-boot-splash button {
+        margin: 0 4px;
+        padding: 6px 12px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 6px;
+        background: #1f222b;
+        color: #e2e8f0;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
     </style>
+    <script>
+      // Outside the bundle, because it is for when the bundle doesn't load or start. React clears it
+      // away if Studio comes up after all.
+      (() => {
+        const help = () => {
+          const root = document.getElementById("root");
+          if (!root || (root.childElementCount && !root.querySelector(".up-boot-splash"))) return;
+          root.innerHTML =
+            '<div class="up-boot-splash" role="alert"><div class="up-boot-title">STUDIO DIDN\'T START</div>' +
+            '<div class="up-boot-sub">This is only the window. Your patch is still loaded.</div>' +
+            '<div><button type="button">Try again</button><button type="button">Open Classic</button></div></div>';
+          const [retry, classic] = root.querySelectorAll("button");
+          retry.onclick = () => location.reload();
+          classic.onclick = () => window.chrome?.webview?.postMessage({ type: "switchUi", mode: "classic" });
+        };
+        // `true`: a script that fails to load doesn't bubble. Wait for React to clear a failed render.
+        window.addEventListener("error", () => setTimeout(help), true);
+        setTimeout(help, 15000);
+      })();
+    </script>
   </head>
   <body>
     <div id="root">

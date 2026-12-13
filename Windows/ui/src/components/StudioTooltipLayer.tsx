@@ -26,7 +26,8 @@ export function StudioTooltipLayer() {
         window.clearTimeout(timer);
         timer = null;
       }
-      if (activeEl && stashedTitle !== null) {
+      // A title set since is newer: a click on the element can have changed it
+      if (activeEl && stashedTitle !== null && !activeEl.hasAttribute("title")) {
         activeEl.setAttribute("title", stashedTitle);
       }
       activeEl = null;

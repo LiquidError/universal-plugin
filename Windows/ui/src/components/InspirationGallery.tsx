@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@ui-sdk/react/button";
 import {
   SegmentedControl,
@@ -14,17 +14,48 @@ import {
 
 interface InspirationGalleryProps {
   patchFiles: PatchFilesInfo;
-  /** Loads a patch, after asking if it would replace the user's own. `then` runs right after the load is sent off. */
+  /** Loads a patch, after asking if it would replace the user's own. `then` runs once the load is sure to happen. */
   onLoad: (load: PatchLoad, then: () => void) => void;
   onLoadedToStudio: () => void;
 }
 
 export function InspirationGallery({
   patchFiles,
-  onLoad,
+  onLoad: sendLoad,
   onLoadedToStudio,
 }: InspirationGalleryProps) {
   const [filter, setFilter] = useState<string>("All");
+  // Another patch, or another view, ends the notes that Try plays.
+  const stopAudition = useRef(() => {});
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+      stopAudition.current();
+    };
+  }, []);
+
+  const onLoad = (load: PatchLoad, then: () => void) => {
+    stopAudition.current();
+    sendLoad(load, then);
+  };
+
+  const playAudition = (notes: number[]) => {
+    stopAudition.current();
+    if (!here.current) return;
+    let release = () => {};
+    let timer = window.setTimeout(() => {
+      notes.forEach((n) => sendMidi(0x90, n, 100));
+      release = () => notes.forEach((n) => sendMidi(0x80, n, 0));
+      timer = window.setTimeout(() => stopAudition.current(), 700);
+    }, 140);
+    stopAudition.current = () => {
+      window.clearTimeout(timer);
+      release();
+      stopAudition.current = () => {};
+    };
+  };
 
   const filteredPresets =
     filter === "All"
@@ -34,12 +65,7 @@ export function InspirationGallery({
   const applyPreset = (preset: InspirationPreset, audition: boolean) => {
     onLoad({ title: preset.title, code: preset.code }, () => {
       if (audition && preset.auditionNotes.length > 0) {
-        window.setTimeout(() => {
-          preset.auditionNotes.forEach((n) => sendMidi(0x90, n, 100));
-          window.setTimeout(() => {
-            preset.auditionNotes.forEach((n) => sendMidi(0x80, n, 0));
-          }, 700);
-        }, 140);
+        playAudition(preset.auditionNotes);
       } else {
         onLoadedToStudio();
       }

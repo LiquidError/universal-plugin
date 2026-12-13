@@ -37,7 +37,17 @@ export const LATEST_MODELS: ModelDef[] = [
   { id: "claude-haiku-5-5", provider: "Claude", label: "Claude Haiku 5.5", note: "Ultra-fast tweaks" },
 ];
 
-const EFFORT_CYCLE: ("low" | "medium" | "high")[] = ["low", "medium", "high"];
+/** A menu opens upward and scrolls when the canvas has too little room above it. */
+const fitMenu = (menu: HTMLDivElement | null) => {
+  if (!menu) return;
+  const top = menu.closest(".canvas-viewport")?.getBoundingClientRect().top ?? 0;
+  menu.style.maxHeight = `${Math.max(120, menu.getBoundingClientRect().bottom - top - 8)}px`;
+};
+
+type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+// The levels native accepts (UPAISession.cpp), as Classic offers them
+const EFFORT_CYCLE: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+const EFFORT_LABELS: Record<Effort, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 
 interface AgentComposerProps {
   chat: ChatState;
@@ -102,13 +112,12 @@ export function AgentComposer({
   };
 
   const cycleEffort = () => {
-    const idx = EFFORT_CYCLE.indexOf((chat.effort as "low" | "medium" | "high") || "high");
+    const idx = EFFORT_CYCLE.indexOf((chat.effort as Effort) || "high");
     const next = EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length];
     setChatEffort(next);
   };
 
-  const effortLabel =
-    chat.effort === "low" ? "Low" : chat.effort === "medium" ? "Medium" : "High";
+  const effortLabel = EFFORT_LABELS[chat.effort as Effort] ?? "High";
 
   const resolvedPlaceholder =
     placeholder ??
@@ -156,7 +165,7 @@ export function AgentComposer({
             </Button>
 
             {menuOpen === "settings" && (
-              <div className="composer-popover" style={{ width: 324 }}>
+              <div ref={fitMenu} className="composer-popover" style={{ width: 324 }}>
                 <div className="popover-section-label">API Keys (Windows DPAPI Encrypted)</div>
                 <div className="key-status-row">
                   <span className={`key-pill${chat.hasGeminiKey ? " ok" : ""}`}>
@@ -246,7 +255,7 @@ export function AgentComposer({
             </Button>
 
             {menuOpen === "model" && (
-              <div className="composer-popover" style={{ width: 280 }}>
+              <div ref={fitMenu} className="composer-popover" style={{ width: 280 }}>
                 {(["Gemini", "Claude"] as const).map((prov) => (
                   <div key={prov} className="model-group">
                     <div className="popover-section-label">
@@ -283,7 +292,7 @@ export function AgentComposer({
           <Button
             className="composer-effort-btn"
             onClick={cycleEffort}
-            title="Toggle reasoning effort (Low / Medium / High)"
+            title="Toggle reasoning effort (Low / Medium / High / Extra high / Max)"
             aria-label="Reasoning Effort"
           >
             Effort: {effortLabel}

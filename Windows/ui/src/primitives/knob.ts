@@ -127,7 +127,10 @@ export const knob = definePrimitive({
                 0,
                 1
               );
-        commitVal(fromFrac(nextF, s.min, s.max, s.step, s.curve), { reason: "step-key", event });
+        let next = fromFrac(nextF, s.min, s.max, s.step, s.curve);
+        // A press always moves a stepped knob, also where its steps are far apart
+        if (!move.bound && s.step > 0 && Math.abs(next - s.value) < s.step / 2) next = s.value + move.direction * s.step;
+        commitVal(next, { reason: "step-key", event });
       },
       pointerdown(event: PointerEvent, el: HTMLElement) {
         if (event.button !== 0 || context.store.get().disabled) return;

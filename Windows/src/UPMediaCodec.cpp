@@ -34,7 +34,6 @@ namespace up {
 
 static constexpr uint64_t kMaxMediaSamplesTotal = 64ULL * 1024 * 1024;
 static constexpr const char* kTooLong = "the file is too long: at most about 11 minutes in stereo at 48 kHz";
-static constexpr uint64_t kMaxMediaFileBytes = 256ULL * 1024 * 1024;
 
 // Decodes in pieces from `read(frames, interleaved)`, so a small file that unpacks to hours of sound is
 // refused before it has filled the memory. `known` is the file's own frame count, or 0. False only when
@@ -107,7 +106,7 @@ static float decodeMuLawByte(uint8_t u) {
 
 static float decodeALawByte(uint8_t a) {
     a ^= 0x55;
-    int sign = (a & 0x80) ? -1 : 1;
+    int sign = (a & 0x80) ? 1 : -1;  // A-law's sign bit is set for positive samples
     int seg = (a & 0x70) >> 4;
     int t = (a & 0x0F) << 4;
     if (seg == 0) t += 8;
@@ -278,6 +277,10 @@ static bool decodeAiffMemory(const std::vector<uint8_t>& raw, MediaBuffer& out, 
                 break;
             }
         }
+    }
+    if (isFlac) {  // never its compressed bytes as samples
+        err = "the FLAC audio in this AIFC file could not be decoded";
+        return false;
     }
 
     if (!unknownFourCC.empty()) {
@@ -502,8 +505,9 @@ bool isAbletonProtectedAif(const fs::path& p) {
         uint32_t sz = readBE32(hdr + 4);
         size_t dpos = pos + 8;
         if (std::memcmp(hdr, "able", 4) == 0) return true;
-        if (std::memcmp(hdr, "COMM", 4) == 0 && dpos + 22 <= got) {
-            return std::memcmp(buf + dpos + 18, "able", 4) == 0;
+        // An 'able' chunk can come after an ordinary COMM, so the scan goes on.
+        if (std::memcmp(hdr, "COMM", 4) == 0 && sz >= 22 && dpos + 22 <= got && std::memcmp(buf + dpos + 18, "able", 4) == 0) {
+            return true;
         }
         size_t adv = static_cast<size_t>(sz) + (sz & 1U);
         if (adv > got - dpos) break;
@@ -520,7 +524,7 @@ bool decodeAudioFile(const fs::path& p, MediaBuffer& out, std::string& err) {
     }
     auto fileSize = fs::file_size(p, ec);
     if (ec || fileSize == 0 || fileSize > kMaxMediaFileBytes) {
-        err = "audio file is empty or exceeds 256 MB limit";
+        err = "audio file is empty or larger than 256 MB";
         return false;
     }
 
@@ -540,8 +544,8 @@ bool decodeAudioFile(const fs::path& p, MediaBuffer& out, std::string& err) {
 
     std::string raw;  // read first: a file that stays open while it's decoded can't be replaced
     const auto readFile = [&] {
-        if (readWholeFile(p, raw)) return true;
-        err = "the file could not be read: another program may have it open";
+        if (readWholeFile(p, raw, kMaxMediaFileBytes)) return true;  // the limit again: it may have grown since
+        err = "the file could not be read: another program may have it open, or it is larger than 256 MB";
         return false;
     };
 
@@ -609,30 +613,52 @@ bool encodeFloatWavFile(const fs::path& p,
     fs::create_directories(p.parent_path(), ec);
     const fs::path tmp = stagingPathFor(p);
 
-    drwav_data_format fmt{};
-    fmt.container = drwav_container_riff;
-    fmt.format = DR_WAVE_FORMAT_IEEE_FLOAT;
-    fmt.channels = (drwav_uint32)channels.size();
-    fmt.sampleRate = (drwav_uint32)(sampleRate > 0 ? sampleRate : 48000.0);
-    fmt.bitsPerSample = 32;
+    // Written here, not with dr_wav: its header gets its sizes when the file closes, and that can fail
+    // unseen. The frame count is known, so the header is final from the start, and every write and the
+    // close report failure.
+    const uint16_t numChannels = static_cast<uint16_t>(channels.size());
+    const uint32_t rate = static_cast<uint32_t>(sampleRate > 0 ? sampleRate : 48000.0);
+    const uint32_t blockAlign = numChannels * sizeof(float);
+    const uint32_t dataBytes = frames * blockAlign;  // at most 256 MB, see the limit above
+    uint8_t header[44];
+    const auto put16 = [&](size_t at, uint16_t v) { header[at] = uint8_t(v); header[at + 1] = uint8_t(v >> 8); };
+    const auto put32 = [&](size_t at, uint32_t v) { put16(at, uint16_t(v)); put16(at + 2, uint16_t(v >> 16)); };
+    std::memcpy(header, "RIFF", 4);
+    put32(4, 36 + dataBytes);
+    std::memcpy(header + 8, "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 3);  // IEEE float
+    put16(22, numChannels);
+    put32(24, rate);
+    put32(28, rate * blockAlign);
+    put16(32, static_cast<uint16_t>(blockAlign));
+    put16(34, 32);
+    std::memcpy(header + 36, "data", 4);
+    put32(40, dataBytes);
 
-    drwav wav{};
-    if (!drwav_init_file_write_w(&wav, tmp.c_str(), &fmt, nullptr)) {
-        err = "could not open temporary WAV file for writing";
-        return false;
-    }
-    std::vector<float> inter((size_t)frames * channels.size());
-    for (uint32_t i = 0; i < frames; i++) {
-        for (size_t c = 0; c < channels.size(); c++) {
-            inter[i * channels.size() + c] = i < channels[c].size() ? channels[c][i] : 0.0f;
+    bool written = false;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            err = "could not open temporary WAV file for writing";
+            return false;
         }
+        f.write(reinterpret_cast<const char*>(header), sizeof header);
+        std::vector<float> inter;  // a piece at a time, not a second copy of all of it
+        for (uint32_t start = 0; f && start < frames; start += 65536) {
+            const uint32_t n = std::min<uint32_t>(65536, frames - start);
+            inter.assign(size_t(n) * numChannels, 0.0f);
+            for (size_t c = 0; c < numChannels; c++) {
+                const auto& ch = channels[c];
+                for (uint32_t i = 0; i < n && start + i < ch.size(); i++) inter[size_t(i) * numChannels + c] = ch[start + i];
+            }
+            f.write(reinterpret_cast<const char*>(inter.data()), static_cast<std::streamsize>(inter.size() * sizeof(float)));
+        }
+        f.close();
+        written = !f.fail();
     }
-    drwav_uint64 written = drwav_write_pcm_frames(&wav, frames, inter.data());
-    drwav_uninit(&wav);
-
-    // The last part is written when the file closes, and that can't be asked whether it failed.
     const uint64_t size = fs::file_size(tmp, ec);
-    if (written != frames || ec || size < uint64_t(frames) * channels.size() * sizeof(float)) {
+    if (!written || ec || size != sizeof header + uint64_t(dataBytes)) {
         fs::remove(tmp, ec);
         err = "short write while saving WAV file";
         return false;

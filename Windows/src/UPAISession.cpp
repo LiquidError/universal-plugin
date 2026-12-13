@@ -26,6 +26,15 @@ bool AISession::isGeminiModel(const std::string& model) {
     return model.rfind("gemini-", 0) == 0;
 }
 
+// Key files are read, moved to DPAPI, saved and deleted one at a time: a move from the old plain-text file
+// that read the old key could otherwise put it back over a key saved meanwhile.
+static std::mutex gKeyFileMu;
+
+// The levels Classic offers, as on macOS. Above high the thinking budgets stay at high's: max_tokens is 16384.
+static bool isEffortLevel(const std::string& e) {
+    return e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max";
+}
+
 static void scrubString(std::string& s) {
     if (!s.empty()) {
         SecureZeroMemory(s.data(), s.size());
@@ -34,6 +43,7 @@ static void scrubString(std::string& s) {
 }
 
 std::string AISession::loadApiKey(bool gemini) {
+    std::lock_guard<std::mutex> lk(gKeyFileMu);
     fs::path dir = localAppDataDir();
     if (dir.empty()) return {};
     fs::path p = dir / (gemini ? "gemini-api-key" : "anthropic-api-key");
@@ -80,6 +90,7 @@ bool AISession::storeApiKey(const std::string& rawKey, const std::string& active
     scrubString(key);
     if (!encOk) return false;
 
+    std::lock_guard<std::mutex> lk(gKeyFileMu);
     return FileSyncWin::writeTextFile(dir / (gemini ? "gemini-api-key" : "anthropic-api-key"), enc);
 }
 
@@ -87,12 +98,17 @@ bool AISession::deleteApiKey(bool gemini) {
     fs::path dir = localAppDataDir();
     if (dir.empty()) return false;
     fs::path p = dir / (gemini ? "gemini-api-key" : "anthropic-api-key");
+    std::lock_guard<std::mutex> lk(gKeyFileMu);
     std::error_code ec;
     return fs::remove(p, ec) || !fs::exists(p, ec);
 }
 
 AISession::AISession(AISessionHost host, const std::string& guideText, const std::string& runtimeText)
     : host_(std::move(host)), guide_(guideText), runtime_(runtimeText) {
+    // Every event of a turn goes through emitForTurn, so none of a turn of the project loaded before reaches
+    // the chat that took its place.
+    pageEvent_ = std::move(host_.emitEvent);
+    if (pageEvent_) host_.emitEvent = [this](const json& ev) { emitForTurn(ev); };
     if (!loadApiKey(true).empty()) {
         model_ = "gemini-4-neon";
     } else if (!loadApiKey(false).empty()) {
@@ -106,6 +122,7 @@ AISession::~AISession() {
 
 void AISession::restoreState(const std::string& persistedJson) {
     cancelToken_.cancel();  // a turn under way is about the project that was loaded before
+    std::lock_guard<std::mutex> turnEvents(emitMu_);  // its event being given now reaches the page before our history
     std::lock_guard<std::mutex> lk(mu_);
     conversation_++;
     messages_.clear();
@@ -121,7 +138,7 @@ void AISession::restoreState(const std::string& persistedJson) {
         }
         if (j.contains("effort") && j["effort"].is_string()) {
             std::string e = j["effort"].get<std::string>();
-            if (e == "low" || e == "medium" || e == "high") effort_ = std::move(e);
+            if (isEffortLevel(e)) effort_ = std::move(e);
         }
         if (j.contains("showThinking") && j["showThinking"].is_boolean()) {
             showThinking_ = j["showThinking"].get<bool>();
@@ -150,7 +167,7 @@ void AISession::persistLocked() {
 void AISession::setSettings(const std::string& model, const std::string& effort, bool showThinking) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!model.empty() && isValidModelName(model)) model_ = model;
-    if (effort == "low" || effort == "medium" || effort == "high") effort_ = effort;
+    if (isEffortLevel(effort)) effort_ = effort;
     showThinking_ = showThinking;
     persistLocked();
 }
@@ -222,9 +239,7 @@ void AISession::revertFile(const std::string& file, const std::string& code) {
     // Fast non-blocking revert safe to invoke directly on the UI thread
     if (host_.snapshotFile) host_.snapshotFile(file);
     std::string status = host_.quickRevert ? host_.quickRevert(file, code) : "";
-    if (host_.emitEvent) {
-        host_.emitEvent({{"ev", "reverted"}, {"file", file}, {"status", status}});
-    }
+    if (pageEvent_) pageEvent_({{"ev", "reverted"}, {"file", file}, {"status", status}});  // not a turn's
 }
 
 void AISession::sendPrompt(const std::string& userText) {
@@ -621,9 +636,25 @@ static std::vector<json> messagesWithLiveContext(const std::vector<json>& msgs, 
     return out;
 }
 
+json AISession::claudeRequestOptions(const std::string& model, const std::string& effort, bool showThinking, bool withEffort) {
+    json opts = json::object();
+    if (withEffort) opts["output_config"] = {{"effort", effort}};
+    if (showThinking && model.find("haiku") == std::string::npos) {
+        int budget = effort == "low" ? 2048 : effort == "medium" ? 6144 : 10240;
+        opts["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
+    }
+    return opts;
+}
+
+json AISession::geminiThinkingConfig(const std::string& effort, bool showThinking) {
+    json cfg = {{"thinkingBudget", effort == "low" ? 2048 : effort == "medium" ? 6144 : 10240}};
+    if (showThinking) cfg["includeThoughts"] = true;
+    return cfg;
+}
+
 bool AISession::runClaudeRound(
     const std::string& apiKey, const std::string& model, const std::string& effort,
-    bool showThinking, int /*round*/, std::vector<json>& outBlocks,
+    bool showThinking, int round, std::vector<json>& outBlocks,
     std::string& outStopReason, std::string& outError, bool& outNeedsKey) {
 
     std::vector<json> snap;
@@ -653,10 +684,8 @@ bool AISession::runClaudeRound(
         {"tools", toolSchemasAnthropic()},
         {"messages", reqMessages}
     };
-    if (showThinking && model.find("haiku") == std::string::npos) {
-        int budget = effort == "low" ? 2048 : effort == "medium" ? 6144 : 10240;
-        req["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
-    }
+    const bool withEffort = !effortRefused_.load();
+    for (auto& [field, value] : claudeRequestOptions(model, effort, showThinking, withEffort).items()) req[field] = value;
 
     std::vector<std::wstring> headers = {
         L"Content-Type: application/json",
@@ -737,6 +766,13 @@ bool AISession::runClaudeRound(
             } catch (...) {}
         });
 
+    // An API that doesn't take effort answers 400 before streaming anything: say so once, send again without it.
+    if (!http.ok && outError.empty() && http.statusCode == 400 && withEffort &&
+        (http.errorBody.find("output_config") != std::string::npos || http.errorBody.find("effort") != std::string::npos)) {
+        effortRefused_.store(true);
+        if (host_.emitEvent) host_.emitEvent({{"ev", "retry"}, {"attempt", 1}, {"delay", 0}, {"note", "the API rejected `output_config`; sending again without it"}});
+        return runClaudeRound(apiKey, model, effort, showThinking, round, outBlocks, outStopReason, outError, outNeedsKey);
+    }
     if (!http.ok || !outError.empty()) {
         if (outError.empty()) {
             if (!http.transportError.empty()) {
@@ -825,11 +861,7 @@ bool AISession::runGeminiRound(
     }
     json contents = toGeminiContents(messagesWithLiveContext(snap, buildContextBlock()));
 
-    json genCfg = {{"maxOutputTokens", 16384}};
-    if (showThinking) {
-        int budget = effort == "low" ? 2048 : effort == "medium" ? 6144 : 10240;
-        genCfg["thinkingConfig"] = {{"includeThoughts", true}, {"thinkingBudget", budget}};
-    }
+    json genCfg = {{"maxOutputTokens", 16384}, {"thinkingConfig", geminiThinkingConfig(effort, showThinking)}};
 
     json req = {
         {"systemInstruction", {{"parts", json::array({{{"text", buildSystemPrompt()}}})}}},
@@ -960,6 +992,16 @@ bool AISession::runGeminiRound(
     if (host_.emitEvent && (promptTokens > 0 || outTokens > 0)) {
         host_.emitEvent({{"ev", "usage"}, {"model", model}, {"input", promptTokens}, {"output", outTokens}});
     }
+    return true;
+}
+
+bool AISession::emitForTurn(const json& ev) {
+    std::lock_guard<std::mutex> one(emitMu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!turnIsCurrentLocked()) return false;
+    }
+    if (pageEvent_) pageEvent_(ev);
     return true;
 }
 
@@ -1112,7 +1154,8 @@ void AISession::workerTurn(std::string userText, std::string model, std::string 
     // while it asks for our state.
     const auto finish = [this](json ev) {
         busy_.store(false);
-        if (host_.emitEvent) host_.emitEvent(ev);
+        // The chat of another project only needs to know that the session is free again.
+        if (!emitForTurn(ev) && pageEvent_) pageEvent_(stateForPage());
     };
     const auto rollBack = [&]() {
         std::lock_guard<std::mutex> lk(mu_);

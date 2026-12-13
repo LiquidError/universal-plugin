@@ -288,6 +288,7 @@ function render(d, { cycles = 1, args = [] } = {}) {
   const wav = path.join(outDir, "canvas-graph.wav");
   fs.writeFileSync(js, typeof d === "string" ? d : compileCanvasToDsp(d, ""), "utf8");
   const blocks = Math.ceil((cycles * 16 * STEP) / 480);
+  fs.rmSync(wav, { force: true }); // never read the last render's
   try {
     execFileSync(uprender, [js, "--frames", "480", "--blocks", String(blocks), "--in", "0", "--wav", wav, "--quiet", ...args], { encoding: "utf8", stdio: "pipe", cwd: root });
   } catch {
@@ -295,6 +296,7 @@ function render(d, { cycles = 1, args = [] } = {}) {
   }
   const b = fs.readFileSync(wav);
   const at = b.indexOf("data") + 8;
+  if (b.length - at !== blocks * 480 * 8) throw new Error(`uprender wrote ${b.length - at} bytes of audio for ${blocks} blocks`);
   return Float32Array.from({ length: (b.length - at) >> 3 }, (_, i) => b.readFloatLE(at + i * 8));
 }
 const near = (a, b) => Math.abs(a - b) < 1e-6;
@@ -444,6 +446,18 @@ const isSteps = (x, want) => {
   const keptBehind = render(behind(echoes([["e1", "echo", { space: 90, division: "1/4" }]])), { cycles: 1, args: ["--swap-at", `24:${alone}`] });
   check(same(keptBehind, render(behind(echoes([])), { cycles: 1 })) && loud(keptBehind, 4 * STEP, 5 * STEP) > 0.003, "the-section-that-plays-gets-its-sound-first");
 
+  // And when the edit comes right after the song moved on: bar 2 starts on a block's last sample.
+  // k1 follows a grid without kicks, so only k2 has just been hit.
+  const kicks808 = (...ids) => ids.map((id) => [id, "kick", { style: "808", pitch: 60, decay: 10, punch: 60 }]);
+  const moved = (...ids) => canvas([
+    section("a", [grid({ kick: steps(0) }), ...kicks808("ka"), OUT], ["grid.pulse > ka.pulse", "ka.audio > out.main1"], { cycles: 1 }),
+    section("b", [grid({}), ...kicks808(...ids), OUT], [...(ids.length > 1 ? ["grid.pulse > k1.pulse", "k1.audio > out.main1"] : []), "k2.audio > out.main1"], { cycles: 1 }),
+  ], { playMode: "song", followHost: true });
+  fs.writeFileSync(alone, compileCanvasToDsp(moved("k2"), ""), "utf8");
+  const bar2 = ["--transport", "0:1:125:0.00006"];
+  const keptSong = render(moved("k1", "k2"), { cycles: 2, args: [...bar2, "--swap-at", `192:${alone}`] });
+  check(same(keptSong, render(moved("k2"), { cycles: 2, args: bar2 })) && loud(keptSong, 16 * STEP, 17 * STEP) > 0.05, "the-section-the-song-just-reached-gets-its-sound-first");
+
   // A canvas that has been playing since before blocks had owners: its state has none.
   const older = path.join(outDir, "canvas-graph-older.js");
   fs.writeFileSync(older, compileCanvasToDsp(echoes([]), "").replace("function init() {", "function init() {\n  delete state.owners;"), "utf8");
@@ -498,6 +512,10 @@ const isSteps = (x, want) => {
   check(isSteps(render(song({ followHost: false }), { cycles: 2, args: daw("0:0:60:0") }), [0, 16]), "without-follow-the-daw-is-ignored");
   check(!!render(song({ bpm: 90 }), { args: [...daw("0:0:125:0"), "--param-at", "10:5=0", "--param-at", "20:5=1", "--expect-probe", "70:1:1", "--expect-probe", "71:125:125"] }), "play-while-live-is-stopped-uses-its-tempo");
   check(!!render(song({ playing: false }), { args: [...daw("0:1:99:0"), "--expect-probe", "70:1:1", "--expect-probe", "71:99:99", "--expect-probe", "72:1:1"] }), "the-page-sees-the-daws-state");
+  // Full Song switched on 0.23 of a step into bar 2, which is section b
+  check(!!render(song({ playing: false }), { args: [...daw("0:1:125:0.1"), "--param-at", "190:6=1", "--expect-probe", "0:1:1"] }), "full-song-moves-at-once-while-the-daw-plays");
+  // 194 blocks of 480 samples, one point in eight: the scope's oldest point is number 56
+  check(!!render(song({ playing: false }), { cycles: 1.01, args: ["--expect-probe", "73:56:56"] }), "the-scope-says-where-it-starts");
 }
 
 // 9b. Where Play and Full Song start, and each section's level
@@ -528,6 +546,10 @@ const isSteps = (x, want) => {
   const full = levels(80), low = levels(20), turned = levels(80, ["--param-at", "5:7=0.2"]);
   check(near(low[0], full[0]) && low[1] < 0.35 * full[1], "each-section-has-its-own-level");
   check(turned[0] < 0.35 * full[0] && turned[1] < 0.35 * full[1], "the-level-parameter-moves-the-whole-song");
+  const muted = song({ playMode: "song" });
+  muted.sections[0].nodes[1] = { ...muted.sections[0].nodes[1], params: { volume: 0 } };
+  const quietA = render(muted, { cycles: 3 });
+  check(loud(quietA, 16 * STEP, 17 * STEP) < 1e-4 && near(loud(quietA, 36 * STEP, 37 * STEP), full[1]), "a-silent-selected-section-leaves-the-others-alone");
 }
 
 // 9c. The knobs that are also host parameters are heard, and the modes of the blocks
@@ -577,15 +599,24 @@ const isSteps = (x, want) => {
   // A blip at the start of each of the four slices that Chop plays
   for (let i = 0; i < frames; i++) wav.writeFloatLE(i % 9200 < 1200 ? 0.5 * Math.sin(i * 0.2) : 0, 44 + i * 4);
   fs.writeFileSync(path.join(media, "blips.wav"), wav);
-  const sample = (mode, wired) => {
-    const x = play([grid({ kick: steps(3, 6), hat: steps(10) }), ["smp", "sample", { file: "blips.wav", mode, pitch: 0, start: 0, gain: 85 }]],
+  const playSample = (mode, wired, on = { kick: steps(3, 6), hat: steps(10) }, start = 0) =>
+    play([grid(on), ["smp", "sample", { file: "blips.wav", mode, pitch: 0, start, gain: 85 }]],
       [...(wired ? ["grid.pulse > smp.pulse"] : []), "smp.audio > out.main1"], { args: ["--media", media] });
+  const sample = (mode, wired) => {
+    const x = playSample(mode, wired);
     // Where a trigger is due, the blip is in the step's first 25 ms
     return x && range(1, 16).filter((s) => loud(x, s * STEP, s * STEP + 480) > 0.1);
   };
   // Beat plays on through the file. Its later blips never fall on the start of a step.
   check(String(sample("beat", true)) === "3,6" && String(sample("beat", false)) === "4,8,12", "sample-beat-plays-the-kick-steps");
   check(String(sample("chop", true)) === "6,10" && String(sample("chop", false)) === "2,4,6,8,10,12,14", "sample-chop-plays-eighths");
+  // One trigger, on step 2: Beat goes on to the next blip, Chop ends with its slice
+  const once = { kick: steps(2) }, from = 2 * STEP, next = from + 9200;
+  const slice = playSample("chop", true, once);
+  check(loud(slice, from, from + 1200) > 0.1 && loud(playSample("beat", true, once), next, next + 1200) > 0.1 && loud(slice, next, slice.length) < 1e-4, "sample-chop-ends-with-its-slice");
+  // Its fourth slice starts over at Start: 40 % + 3 slices is past the end
+  const wrapped = playSample("chop", true, { kick: steps(6) }, 40);
+  check(loud(wrapped, 6 * STEP, 6 * STEP + 1200) > 0.1, "sample-chop-slices-past-the-end-still-sound");
 }
 
 // 10. The canvas store: cables it refuses, blocks it wires in by itself, and old documents
@@ -625,6 +656,21 @@ const isSteps = (x, want) => {
   load(canvas([section("s", [grid({}), OUT], ["grid.audio > out.main1"])]));
   const b = run("addNode", { type: "bass" }).nodeId;
   check(is(["grid.audio > out.main1", `grid.pulse > ${b}.pulse`, `${b}.audio > out.main2`]), "added-bass-plays-the-grid");
+
+  // A block plays one grid: a second orange cable takes the first one's place. A document that has
+  // two keeps the one it played.
+  const two = [grid({}), ["grid2", "beat", {}], bass, OUT];
+  load(canvas([section("s", two, ["grid.pulse > bass.pulse", "bass.audio > out.main1"])]));
+  run("connect", { fromNode: "grid2", fromPort: "pulse", toNode: "bass", toPort: "pulse" });
+  check(is(["grid2.pulse > bass.pulse", "bass.audio > out.main1"]), "a-second-pulse-cable-replaces-the-first");
+  load(canvas([section("s", two, ["grid.pulse > bass.pulse", "grid2.pulse > bass.pulse", "bass.audio > out.main1"])]));
+  check(is(["grid.pulse > bass.pulse", "bass.audio > out.main1"]), "two-pulse-cables-keep-the-one-that-played");
+
+  // A canvas without sections is a canvas too
+  const none = { ...canvas([section("s", [OUT], [])]), sections: [], activeTabId: "song-map", selectedSectionId: "" };
+  load(none);
+  check(store.getCanvasDoc().sections.length === 0 && !!render(none), "a-canvas-without-sections-opens-and-compiles");
+  check(run("addSection", { kind: "empty" }).ok && store.getCanvasDoc().sections.length === 1, "and-takes-a-new-section");
 
   // Documents from before: orange cables into effects did nothing, and Splice passed the pulse on.
   const old = canvas([section("s", [grid({}), ["spl", "splice", {}], bass, ["pad", "pad", {}], filter, OUT], [
@@ -883,6 +929,14 @@ const isSteps = (x, want) => {
     stdin: { contents: `export * from "./Windows/ui/src/bridge.ts";`, resolveDir: root, loader: "ts" },
     bundle: true, format: "esm", outfile: bridgePath, logLevel: "silent",
     nodePaths: [path.join(root, "Windows", "ui", "node_modules")],
+    plugins: [{
+      // Outside a component the store's hook just reads the store.
+      name: "react-outside-a-component",
+      setup(b) {
+        b.onResolve({ filter: /^react$/ }, () => ({ path: "react", namespace: "stub" }));
+        b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({ contents: "export const useSyncExternalStore = (_s, get) => get();" }));
+      },
+    }],
   });
   const sent = [];
   globalThis.window = Object.assign(globalThis.window ?? {}, { chrome: { webview: { postMessage: (m) => sent.push(m) } } });
@@ -913,6 +967,17 @@ const isSteps = (x, want) => {
   const agreed = bridge.replacePatch("canvas");
   window.__replaceAccepted();
   check((await agreed) === true && now().code === "canvas", "edits/an-accepted-replacement-answers-yes");
+  window.__setCode("mine", false, null);
+  bridge.replacePatch("first canvas");
+  bridge.replacePatch("second canvas");
+  window.__replaceRefused();
+  window.__replaceRefused();
+  check(now().code === "mine", "edits/two-refused-replacements-go-back-to-the-patch-before-both", `code=${now().code}`);
+  const loads = [bridge.keepPatchThenLoad({ type: "linkPatch", name: "A.js" }), bridge.keepPatchThenLoad({ type: "linkPatch", name: "B.js" })];
+  window.__replaceRefused();
+  window.__replaceAccepted();
+  const answers = await Promise.all(loads);
+  check(answers[0] === false && answers[1] === true, "edits/a-load-says-whether-it-was-made", `answers=${answers}`);
   window.__setCode("saved", false, "typed more");
   bridge.setLocalCode("typed again");
   check(last().base === "saved", "edits/a-refused-replacement-keeps-them");
@@ -927,6 +992,28 @@ const isSteps = (x, want) => {
   window.__setLibraryCode("lib", false, null);
   bridge.setLocalLibraryCode("lib typed");
   check(last().file === "library" && last().code === "lib typed" && last().base === "lib", "edits/native-hears-edits-to-the-library");
+
+  // The agent's steps: what didn't finish isn't shown as done, now or when the chat is opened again.
+  const steps = () => bridge.useStudioState().chat.messages.flatMap((m) => m.steps ?? []);
+  const turn = (end) => {
+    window.__chat(JSON.stringify({ ev: "history", messages: [] }));
+    window.__chat(JSON.stringify({ ev: "turnStart" }));
+    window.__chat(JSON.stringify({ ev: "toolStart", id: "t1", name: "write_patch" }));
+    window.__chat(JSON.stringify({ ev: "turnEnd", ...end }));
+    return steps()[0]?.status;
+  };
+  check(turn({ stopReason: "max_tokens" }) === "error", "chat/a-step-the-cut-off-answer-left-open-failed", `status=${steps()[0]?.status}`);
+  check(turn({ stopReason: "end_turn" }) === "done", "chat/a-finished-turn-closes-its-steps");
+  window.__chat(JSON.stringify({ ev: "history", messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: ["a", "b", "c"].map((id) => ({ type: "tool_use", id, name: "write_patch", input: {} })) },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "a", content: "ok" },
+      { type: "tool_result", tool_use_id: "b", is_error: true, content: "line 3 is broken" },
+    ] },
+  ] }));
+  check(steps().map((s) => s.status).join() === "done,error,error", "chat/history-keeps-what-failed", steps().map((s) => s.status).join());
+  check(/line 3 is broken/.test(steps()[1]?.detail ?? ""), "chat/history-keeps-why", `detail=${steps()[1]?.detail}`);
 }
 
 console.log(`test_canvas_dsp: ${pass} passed, ${fail} failed`);

@@ -9,6 +9,8 @@ get_filename_component(UP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(JSENGINE_V8_LIB "${CMAKE_CURRENT_SOURCE_DIR}/jsengine-v8/target/release/jsengine_v8.lib")
 set(WEBVIEW2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native")
 set(VST3SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vst3sdk")
+# Where uprender.exe and up_win_tests.exe go. test.ps1 runs them from build/.
+set(UP_OUTPUT_DIR "${UP_ROOT}/build" CACHE PATH "Folder for uprender.exe and up_win_tests.exe")
 
 set(UP_V8_WIN_LIBS
     "${JSENGINE_V8_LIB}"
@@ -53,10 +55,10 @@ endif()
 target_link_libraries(uprender PRIVATE ${UP_V8_WIN_LIBS})
 
 set_target_properties(uprender PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${UP_ROOT}/build"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${UP_ROOT}/build"
-    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${UP_ROOT}/build"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${UP_ROOT}/build"
+    RUNTIME_OUTPUT_DIRECTORY "${UP_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${UP_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${UP_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${UP_OUTPUT_DIR}"
 )
 
 # ---------------------------------------------------------------------------
@@ -77,6 +79,8 @@ add_executable(up_win_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/src/UPControlServer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/UPHttpClient.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/UPHttpClient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/UPAISession.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/UPAISession.cpp"
 )
 
 target_include_directories(up_win_tests PRIVATE
@@ -110,10 +114,10 @@ target_link_libraries(up_win_tests PRIVATE
 )
 
 set_target_properties(up_win_tests PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${UP_ROOT}/build"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${UP_ROOT}/build"
-    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${UP_ROOT}/build"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${UP_ROOT}/build"
+    RUNTIME_OUTPUT_DIRECTORY "${UP_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${UP_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${UP_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${UP_OUTPUT_DIR}"
 )
 
 # ---------------------------------------------------------------------------
@@ -189,23 +193,27 @@ if(EXISTS "${VST3SDK_DIR}/CMakeLists.txt")
         mfuuid
     )
 
-    # Copy Extension/Resources into UniversalPlugin.vst3/Contents/Resources/
-    add_custom_command(TARGET UniversalPlugin POST_BUILD
+    # Extension/Resources and the Studio bundle (Windows/ui/dist) into UniversalPlugin.vst3/Contents/Resources/.
+    # A target of their own, which runs on every build: after a change to them alone the plug-in isn't
+    # linked again, and a step after its link would not run.
+    set(UP_STAGE_RESOURCES
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${UP_ROOT}/Extension/Resources"
             "$<TARGET_FILE_DIR:UniversalPlugin>/../Resources"
-        COMMENT "Copying Extension/Resources into UniversalPlugin.vst3/Contents/Resources"
     )
-
-    # Copy built @ui-sdk Studio UI bundle into UniversalPlugin.vst3/Contents/Resources/studio/
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/dist/index.html")
-        add_custom_command(TARGET UniversalPlugin POST_BUILD
+        # Emptied first, so files from an older bundle don't stay
+        list(APPEND UP_STAGE_RESOURCES
             COMMAND ${CMAKE_COMMAND} -E remove_directory
                 "$<TARGET_FILE_DIR:UniversalPlugin>/../Resources/studio"
             COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/ui/dist"
                 "$<TARGET_FILE_DIR:UniversalPlugin>/../Resources/studio"
-            COMMENT "Copying Windows/ui/dist into UniversalPlugin.vst3/Contents/Resources/studio"
         )
     endif()
+    add_custom_target(UniversalPluginResources ${UP_STAGE_RESOURCES}
+        COMMENT "Copying Extension/Resources and Windows/ui/dist into UniversalPlugin.vst3/Contents/Resources"
+        VERBATIM
+    )
+    add_dependencies(UniversalPlugin UniversalPluginResources)
 endif()

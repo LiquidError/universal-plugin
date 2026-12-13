@@ -14,6 +14,14 @@ if (-not (Test-Path $uprender)) {
 $pass = 0
 $fail = 0
 
+# A program that can't be started leaves $LASTEXITCODE as it was, so it is set to a failure first.
+function Invoke-Suite {
+    param([scriptblock]$Cmd)
+    $global:LASTEXITCODE = 1
+    & $Cmd
+    if ($LASTEXITCODE -ne 0) { $script:fail++ }
+}
+
 function Run-UprenderTest {
     param([string]$File, [string]$ArgLine, [int]$WantExit = 0)
     $argList = @($File)
@@ -69,33 +77,28 @@ Run-UprenderTest -File "Extension/Resources/empty-library/new-effect.js" -ArgLin
 Write-Host "==> uprender: $pass passed, $fail failed"
 
 Write-Host "==> JS runtime tests (node --test)"
-& node --test (Get-ChildItem "$root\tests\js" -Filter *.test.js).FullName
-if ($LASTEXITCODE -ne 0) { $fail++ }
+Invoke-Suite { & node --test (Get-ChildItem "$root\tests\js" -Filter *.test.js).FullName }
 
 $presetTest = "$root\Windows\tests\test_presets.mjs"
 if (Test-Path $presetTest) {
     Write-Host "==> Inspiration Gallery preset DSP tests (test_presets.mjs)"
-    & node $presetTest
-    if ($LASTEXITCODE -ne 0) { $fail++ }
+    Invoke-Suite { & node $presetTest }
 }
 
 $canvasTest = "$root\Windows\tests\test_canvas_dsp.mjs"
 if (Test-Path $canvasTest) {
     Write-Host "==> Sound Canvas DSP & Cycles compiler tests (test_canvas_dsp.mjs)"
-    & node $canvasTest
-    if ($LASTEXITCODE -ne 0) { $fail++ }
+    Invoke-Suite { & node $canvasTest }
 }
 
 Write-Host "==> Audio engine tests (cargo test)"
 # One at a time: each engine has a top-priority thread, and with few cores several of them starve the rest.
-& cargo test --release --manifest-path "$root\Windows\jsengine-v8\Cargo.toml" -- --test-threads=1
-if ($LASTEXITCODE -ne 0) { $fail++ }
+Invoke-Suite { & cargo test --release --manifest-path "$root\Windows\jsengine-v8\Cargo.toml" -- --test-threads=1 }
 
 $winTests = "$root\build\up_win_tests.exe"
 if (Test-Path $winTests) {
     Write-Host "==> Native Windows C++ module tests (up_win_tests.exe)"
-    & $winTests
-    if ($LASTEXITCODE -ne 0) { $fail++ }
+    Invoke-Suite { & $winTests }
 } else {
     Write-Error "Missing $winTests - build up_win_tests target first."
     $fail++
@@ -104,8 +107,7 @@ if (Test-Path $winTests) {
 $mcpTest = "$root\Windows\tests\test_mcp.py"
 if (Test-Path $mcpTest) {
     Write-Host "==> MCP server unit tests (test_mcp.py)"
-    & python $mcpTest
-    if ($LASTEXITCODE -ne 0) { $fail++ }
+    Invoke-Suite { & python $mcpTest }
 }
 
 if ($fail -ne 0) { exit 1 }

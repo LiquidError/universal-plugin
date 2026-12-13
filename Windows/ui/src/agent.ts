@@ -15,6 +15,8 @@ declare global {
   interface Window {
     agent?: typeof agent;
     __upAgentDispatch?: (reqJson: string) => void;
+    /** Set by native while __upAgentDispatch runs: the request's id. */
+    __upAgentRequest?: string;
     __upPostNative?: (msg: Record<string, unknown>) => void;
     __upCanvasDispatch?: (cmd: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
   }
@@ -74,7 +76,8 @@ window.__upAgentDispatch = async (reqJson: string) => {
 
   if (req.op === "query") {
     Promise.resolve(agent.query((req.payload as Record<string, unknown>) ?? {}))
-      .then((res) => reply(true, { result: res }))
+      // A query it can't run resolves too, with { error } where the list should be
+      .then((res) => ("error" in res ? reply(false, res) : reply(true, { result: res })))
       .catch((err) => reply(false, { error: String(err) }));
     return;
   }

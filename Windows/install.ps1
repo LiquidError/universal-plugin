@@ -161,18 +161,33 @@ if ((Test-Path $Dest) -and (Test-BundleLocked $Dest)) {
     Write-Host "`r  [OK  ] Plugin released $dash continuing install.                    " -ForegroundColor Green
 }
 
-# 4. Replace bundle cleanly
+# 4. Replace bundle cleanly: the new one is copied next to it first, and the old one is put back if the
+# replacement fails, so a full disk or a locked file never leaves no plug-in at all.
+$destPath = $Dest.TrimEnd('\', '/')
+$staged = "$destPath.new"
+$previous = "$destPath.old"
 try {
-    if (Test-Path $Dest) {
-        Write-Step "STEP" "Replacing previous installation..." DarkGray
-        Remove-Item -Recurse -Force $Dest
-    }
-    $parent = Split-Path -Parent $Dest
+    $parent = Split-Path -Parent $destPath
     if ($parent -and (-not (Test-Path $parent))) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    Copy-Item -Recurse -Force $src $Dest
+    foreach ($leftover in $staged, $previous) {
+        if (Test-Path $leftover) { Remove-Item -Recurse -Force $leftover }
+    }
+    Copy-Item -Recurse -Force $src $staged
+    if (Test-Path $destPath) {
+        Write-Step "STEP" "Replacing previous installation..." DarkGray
+        [System.IO.Directory]::Move($destPath, $previous)
+    }
+    try {
+        [System.IO.Directory]::Move($staged, $destPath)
+    } catch {
+        if (Test-Path $previous) { [System.IO.Directory]::Move($previous, $destPath) }
+        throw
+    }
+    if (Test-Path $previous) { Remove-Item -Recurse -Force $previous -ErrorAction SilentlyContinue }  # installed: a leftover is harmless
 } catch {
+    if (Test-Path $staged) { Remove-Item -Recurse -Force $staged -ErrorAction SilentlyContinue }
     Write-NoticeBox -Title "Could not replace UniversalPlugin.vst3" -Lines @(
         $_.Exception.Message,
         "Make sure Ableton Live (and any plugin scanner) is fully closed, then try again."

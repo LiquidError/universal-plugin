@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ import server as mcp_server  # noqa: E402
 class MockControlHandler(http.server.BaseHTTPRequestHandler):
     expected_token = "test-secret-token-0123456789"
     last_request: dict = {}
+    health_auths: list = []  # the Authorization of every /health probe
 
     def log_message(self, format, *args):
         pass
@@ -46,6 +48,8 @@ class MockControlHandler(http.server.BaseHTTPRequestHandler):
             "host": self.headers.get("Host", ""),
             "auth": self.headers.get("Authorization", ""),
         }
+        if self.path == "/health":
+            MockControlHandler.health_auths.append(self.headers.get("Authorization", ""))
         if not self._check_auth():
             return
         if self.path == "/health":
@@ -90,8 +94,8 @@ class MockControlHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/instance/inst%2F1/param":
             data = json.loads(body)
-            if data.get("name") == "fail":
-                self._send_json(200, {"ok": False, "error": "unknown param"})
+            if data.get("name") == "fail":  # as a native patch write fails: no `error`
+                self._send_json(200, {"ok": False, "status": "unknown param"})
             else:
                 self._send_json(200, {"ok": True, "name": data.get("name")})
             return
@@ -147,13 +151,45 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(servers[0]["port"], self.port)
 
     def test_a_stale_file_for_the_same_port_does_not_hide_the_live_one(self):
-        stale = Path(self.tmp_dir.name) / "server-00001.json"  # read first
+        live = Path(self.tmp_dir.name) / "server-99999.json"
+        stale = Path(self.tmp_dir.name) / "server-00001.json"
         stale.write_text(json.dumps({"port": self.port, "token": "from-a-crash"}), encoding="utf-8")
+        real_glob = Path.glob
         try:
-            servers = mcp_server.discover_servers()
+            # The order the files are listed in, and which one is newer, each both ways round
+            for stale_first, stale_newer in ((True, True), (True, False), (False, True), (False, False)):
+                case = (stale_first, stale_newer)
+                order = [stale, live] if stale_first else [live, stale]
+                Path.glob = lambda self, pattern, order=order: iter(order)
+                now = live.stat().st_mtime
+                os.utime(stale, (now + 10, now + 10) if stale_newer else (now - 10, now - 10))
+                MockControlHandler.health_auths = []
+                servers = mcp_server.discover_servers()
+                self.assertEqual([s["token"] for s in servers], [MockControlHandler.expected_token], case)
+                live_auth = f"Bearer {MockControlHandler.expected_token}"
+                # Newest first, whatever the listing order, and a port whose live server answered isn't probed again
+                expected = ["Bearer from-a-crash", live_auth] if stale_newer else [live_auth]
+                self.assertEqual(MockControlHandler.health_auths, expected, case)
         finally:
+            Path.glob = real_glob
             stale.unlink()
-        self.assertEqual([s["token"] for s in servers], [MockControlHandler.expected_token])
+
+    def test_a_request_that_is_not_an_object_is_refused_and_the_next_is_read(self):
+        self.assertEqual(mcp_server.handle_rpc([])["error"]["code"], -32600)
+        bad_params = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": []}
+        self.assertEqual(mcp_server.handle_rpc({**bad_params, "params": [1]})["error"]["code"], -32602)
+        bad_args = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_state", "arguments": [1]}}
+        self.assertEqual(mcp_server.handle_rpc(bad_args)["error"]["code"], -32602)
+        lines = "[]\n" + json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}) + "\n"
+        real_in, real_out = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = io.StringIO(lines), io.StringIO()
+        try:
+            mcp_server.main()
+            answers = [json.loads(l) for l in sys.stdout.getvalue().splitlines()]
+        finally:
+            sys.stdin, sys.stdout = real_in, real_out
+        self.assertEqual([a.get("id") for a in answers], [None, 3])
+        self.assertIn("result", answers[1])
 
     def test_missing_arguments_are_refused_and_empty_ones_are_not(self):
         MockControlHandler.last_request = {}

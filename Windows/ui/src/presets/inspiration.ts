@@ -265,6 +265,5 @@ export function inferSignalChain(code: string): string[] {
   if (/\bdelay\b|\bDelay\b/.test(code)) nodes.push("Delay");
   if (/\bsoftClip\b|\bcompress\b/.test(code)) nodes.push("Drive");
   if (/\blimit\b|\bLimiter\b/.test(code)) nodes.push("Limiter");
-  nodes.push("Out");
-  return nodes.slice(0, 7);
+  return [...nodes.slice(0, 6), "Out"];
 }

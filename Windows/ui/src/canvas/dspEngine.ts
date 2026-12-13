@@ -8,8 +8,8 @@ export const CANVAS_ENGINE = String.raw`
 const canvasClock = probe("canvasClock", 6);
 // Live 64-sample waveform scope (slots 6..69) for OLED wave & spectrum visualizer
 const canvasWave = probe("canvasWave", 64);
-// Slots 70..72: [0]=running, [1]=tempo in use, [2]=the DAW is playing
-const canvasHost = probe("canvasHost", 3);
+// Slots 70..73: [0]=running, [1]=tempo in use, [2]=the DAW is playing, [3]=where the scope writes next
+const canvasHost = probe("canvasHost", 4);
 
 // The DAW's transport, where the plug-in provides it:
 // [block number, playing, tempo (0 = unknown), position, loop start, loop end (0 = no loop)],
@@ -30,7 +30,7 @@ const MEMORY = {
   "bass": () => ({ env: 0, phase: 0, freq: 55 }),
   "lead": () => ({ env: 0, phase: 0, freq: 220 }),
   "pad": () => ({ p1: 0, p2: 0, p3: 0 }),
-  "sample": () => ({ pos: 0, active: 0 }),
+  "sample": () => ({ pos: 0, active: 0, end: 0 }),
   "cycle-merge": () => ({}),
   "morph": () => ({}),
   "splice": () => ({}),
@@ -167,6 +167,7 @@ function fire(c) {
       } else if (n.mode === "chop" && (step & 1) === 0 && (c.steady || anyHit(c, s))) {
         const slice = ((step >> 1) + cycle) % 4;
         m.pos = ((n.start + slice * 0.2) % 0.95) * file.frames;
+        m.end = Math.max(m.pos, n.start * file.frames) + 0.2 * file.frames; // where the slice ends
         m.active = 1;
       }
     }
@@ -240,7 +241,6 @@ function runTransport() {
   if (!fullSong) state.secIdx = ACTIVE_SECTION_DEFAULT;
   else if (state.secIdx >= SECTIONS.length) state.secIdx = 0;
   sec = SECTIONS[state.secIdx];
-  state.section = sec.id;
 
   const wasHost = state.hostPlaying;
   if (!TRANSPORT) {
@@ -279,6 +279,7 @@ function runTransport() {
   }
   // Full Song switched on while a section loops: from that section's first cycle, without missing a beat.
   if (fullSong && !state.song && running && !state.hostPlaying) state.cycleIdx = 0;
+  const switched = fullSong !== state.song;
   state.song = fullSong;
   if (!running) return false;
 
@@ -287,7 +288,7 @@ function runTransport() {
     // The DAW's loop can end inside a block.
     if (state.hostPos >= state.loopEnd) state.hostPos -= state.loopLength;
     const tick = Math.floor(state.hostPos);
-    if (tick !== state.tick || !wasHost) locate(tick, fullSong);
+    if (tick !== state.tick || !wasHost || switched) locate(tick, fullSong);
     state.stepPhase = state.hostPos - tick;
     state.hostPos += stepInc;
     runClocks();
@@ -425,6 +426,7 @@ const RENDER = {
     const file = SAMPLES[n.file], loop = n.mode === "loop";
     if (!playing || !file || !file.ready || !(file.frames > 0) || !file.channels.length) return;
     if (!loop && m.active !== 1) return;
+    if (n.mode === "chop" && m.end > 0 && m.pos >= m.end) { m.active = 0; return; }
     const start = Math.floor(n.start * file.frames);
     let p = Math.max(m.pos, start);
     if (p >= file.frames) {
@@ -546,6 +548,7 @@ function onMidi(m) {
 function process(inputs, outputs) {
   state.now++;
   const playing = runTransport();
+  state.section = sec.id; // the transport can have moved on to the next one
   const cyclePhase = (state.stepIdx + Math.min(1, state.stepPhase)) / 16;
   sweep = (state.cycleIdx + cyclePhase) / sec.cycles;
   openNorm = pFilter.value;
@@ -565,7 +568,7 @@ function process(inputs, outputs) {
   // Soft ceiling limiter + Master Level
   // The Level parameter is the selected section's. Turned away from it, it moves the others along.
   const own = SECTIONS[ACTIVE_SECTION_DEFAULT].level;
-  const level = (isActive() || own <= 0 ? pLevel.value : Math.min(1, (sec.level * pLevel.value) / own)) * 1.25;
+  const level = (isActive() ? pLevel.value : own <= 0 ? sec.level : Math.min(1, (sec.level * pLevel.value) / own)) * 1.25;
   const outL = Math.tanh(inL * level);
   const outR = Math.tanh(inR * level);
   outputs[0] = outL;
@@ -588,5 +591,6 @@ function process(inputs, outputs) {
   host[0] = playing ? 1 : 0;
   host[1] = bpm;
   host[2] = state.hostPlaying ? 1 : 0;
+  host[3] = state.waveIdx;
 }
 `;

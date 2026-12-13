@@ -77,7 +77,10 @@ frameworks. User docs: `README.md`, `docs/api.md` (writing patches), `docs/devel
   DSP classes built on it (Saw, Pulse, Tri, Sine, Phasor, Noise, ADSR, Smoother, OnePole, SVF,
   Biquad, DCBlocker, Delay, Compressor, Limiter, `softClip`), the MIDI status constants and record helpers, and the synth
   framework (`Voice`, `Synth`) live in `default-library/library.js`** (the frozen default
-  library), on purpose: nothing native or in runtime.js depends on them. `uprender`
+  library), on purpose: nothing native or in runtime.js depends on them (two exceptions, by
+  name and guarded so a library without them works: `keep()` puts back the library's `scopes()`
+  list after a failed compile, and `begin()` clears its `signalCollector`, which a compile
+  stopped by the time limit inside `Signal.collect()` leaves set). `uprender`
   and `tests/js/host.js` load the template as the default library (`--library none` /
   `new Host({ library: null })` to opt out), so tests match a fresh install.
 - **Per-frame model:** the native boundary is per block; `__rt.collect({init, process,

@@ -80,7 +80,7 @@ def http_json(
 
 
 def discover_servers() -> List[Dict[str, Any]]:
-    candidates: List[Tuple[int, str]] = []
+    candidates: List[Tuple[float, int, str]] = []
     d = local_app_data_dir()
     if d.exists():
         for f in d.glob("server-*.json"):
@@ -89,15 +89,18 @@ def discover_servers() -> List[Dict[str, Any]]:
                 p = int(info.get("port", 0))
                 tok = str(info.get("token", ""))
                 if PORT_MIN <= p <= PORT_MAX and tok:
-                    candidates.append((p, tok))
+                    candidates.append((f.stat().st_mtime, p, tok))
             except Exception:
                 pass
 
     # A DAW that crashed leaves its file behind, and another can have the port by now. Only the one that
-    # answers to its token is live.
+    # answers to its token is live. The newest file of a port is tried first: a server writes its file when
+    # it takes the port, so a live one's file is newer than any left by a server before it. A port where the
+    # newest one gets no answer isn't tried again, so a pile of old files costs one short wait.
+    candidates.sort(key=lambda c: -c[0])
     live = []
     seen_ports = set()
-    for p, tok in candidates:
+    for _, p, tok in candidates:
         if p in seen_ports:
             continue
         status, body = http_json(p, "/health", tok, timeout=0.4)
@@ -162,7 +165,7 @@ TOOLS = [
     },
     {
         "name": "set_patch",
-        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet: call get_state for the result. Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -176,7 +179,7 @@ TOOLS = [
     },
     {
         "name": "edit_patch",
-        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet: call get_state for the result.",
+        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -189,7 +192,7 @@ TOOLS = [
     },
     {
         "name": "set_library",
-        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet: call get_state for the result. Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -464,10 +467,19 @@ def send_msg(msg: Dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def handle_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def rpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def handle_rpc(req: Any) -> Optional[Dict[str, Any]]:
+    # Anything but an object gets an error, and the next line is read as usual.
+    if not isinstance(req, dict):
+        return rpc_error(None, -32600, "Invalid request: expected a JSON object")
     req_id = req.get("id")
     method = req.get("method", "")
     params = req.get("params") or {}
+    if not isinstance(params, dict):
+        return rpc_error(req_id, -32602, "Invalid params: expected an object") if req_id is not None else None
 
     if method == "initialize":
         return {
@@ -488,6 +500,8 @@ def handle_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if method == "tools/call":
         tname = params.get("name", "")
         targs = params.get("arguments") or {}
+        if not isinstance(tname, str) or not isinstance(targs, dict):
+            return rpc_error(req_id, -32602, "Invalid params: name must be a string and arguments an object")
         res = call_tool(tname, targs)
         is_err = isinstance(res, dict) and (
             bool(res.get("error"))
@@ -502,11 +516,7 @@ def handle_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             },
         }
     if req_id is not None:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+        return rpc_error(req_id, -32601, f"Method not found: {method}")
     return None
 
 

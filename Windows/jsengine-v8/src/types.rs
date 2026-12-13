@@ -21,7 +21,6 @@ pub const JSE_PARAM_UNIT_MAX: usize = 16;
 pub const JSE_PARAM_CHOICES_MAX: usize = 256;
 pub const JSE_MEDIA_NAME_MAX: usize = 128;
 pub const JSE_MEDIA_MAX_CHANNELS: usize = 8;
-pub const JSE_MEDIA_MAX_REQUESTS: usize = 32;
 pub const JSE_MEDIA_MAX_PENDING_WRITES: usize = 16;
 pub const JSE_MIDI_QUEUE: usize = 64;
 

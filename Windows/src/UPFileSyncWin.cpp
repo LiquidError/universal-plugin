@@ -560,11 +560,16 @@ bool FileSyncWin::deleteLibrary(const std::string& id) {
 
 void FileSyncWin::setLinkedPatch(const std::string& name) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
+    std::string now;
+    const bool read = readPatch(name, now);
+    setLinkedPatch(name, read ? std::optional<std::string>(std::move(now)) : std::nullopt);
+}
+
+void FileSyncWin::setLinkedPatch(const std::string& name, const std::optional<std::string>& known) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     linkedPatch_ = name;
-    lastLinkedContent_.clear();
-    if (!linkedPatch_.empty()) {
-        readPatch(linkedPatch_, lastLinkedContent_);
-    }
+    lastLinkedContent_.reset();
+    if (known) lastLinkedContent_ = normalizeLF(ensureUtf8(*known));  // as readPatch returns it
 }
 
 bool FileSyncWin::isValidFileName(const std::string& name) {
@@ -689,7 +694,7 @@ bool FileSyncWin::deletePatch(const std::string& name) {
     bool ok = fs::remove(root_ / "patches" / pathFromUtf8(name), ec);
     if (ok && linkedPatch_ == name) {
         linkedPatch_.clear();
-        lastLinkedContent_.clear();
+        lastLinkedContent_.reset();
     }
     return ok;
 }
@@ -830,13 +835,23 @@ bool FileSyncWin::isExample(const std::string& source) const {
     return false;
 }
 
+// The folder in history/ of a patch's versions. A library's are in "library-<id>", so a patch whose name
+// would give the same folder (Windows ignores case, and spaces and dots at the end) gets one inside it
+// instead, which the library's list doesn't show.
+static std::string historyStemForPatch(const std::string& name) {
+    std::string n = name;
+    if (n.rfind("examples/", 0) == 0) n = n.substr(9);
+    if (n.size() > 3 && n.rfind(".js") == n.size() - 3) n = n.substr(0, n.size() - 3);
+    std::string folder = n.substr(0, n.find_last_not_of(" .") + 1);
+    for (auto& c : folder) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (folder.rfind("library-", 0) == 0 && isValidLibraryId(folder.substr(8))) return folder + "/patch";
+    return n;
+}
+
 std::string FileSyncWin::stemForFileLocked(const std::string& file) const {
     if (file == "library") return "library-" + library_.ref.id;
     if (linkedPatch_.empty()) return {};
-    std::string n = linkedPatch_;
-    if (n.rfind("examples/", 0) == 0) n = n.substr(9);
-    if (n.size() > 3 && n.rfind(".js") == n.size() - 3) n = n.substr(0, n.size() - 3);
-    return n;
+    return historyStemForPatch(linkedPatch_);
 }
 
 std::string FileSyncWin::saveSnapshotLocked(const std::string& stem, const std::string& content) const {
@@ -868,10 +883,7 @@ std::string FileSyncWin::snapshotPatch(const std::string& name) const {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     std::string src;
     if (!readPatch(name, src)) return {};
-    std::string n = name;
-    if (n.rfind("examples/", 0) == 0) n = n.substr(9);
-    if (n.size() > 3 && n.rfind(".js") == n.size() - 3) n = n.substr(0, n.size() - 3);
-    return saveSnapshotLocked(n, src);
+    return saveSnapshotLocked(historyStemForPatch(name), src);
 }
 
 std::string FileSyncWin::snapshotLibrary() const {
@@ -1001,7 +1013,7 @@ void FileSyncWin::pollChanges(uint64_t everyMs) {
                     linkedSrc = cur;
                 }
             } else if (isMissing(patchPathForLocked(linkedPatch_))) {
-                lastLinkedContent_.clear();
+                lastLinkedContent_.reset();
                 fireLinked = true;
                 linkedRemoved = true;
             }

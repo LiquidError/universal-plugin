@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -73,6 +74,9 @@ public:
     // Linked patch
     std::string linkedPatch() const;
     void setLinkedPatch(const std::string& name);
+    // `known` is the text the caller already read and applies, so an edit made since then is reported.
+    // Without one (the file couldn't be read) the first poll that can read the file reports it.
+    void setLinkedPatch(const std::string& name, const std::optional<std::string>& known);
 
     // Patches & examples
     std::vector<std::string> patchNames() const;
@@ -160,7 +164,7 @@ private:
 
     // Change detection caches
     std::string lastLibraryContent_;
-    std::string lastLinkedContent_;
+    std::optional<std::string> lastLinkedContent_;  // none: not read yet
     std::vector<std::string> lastPatchNames_;
     std::vector<std::string> lastExampleNames_;
     std::string lastLibraryListSig_;

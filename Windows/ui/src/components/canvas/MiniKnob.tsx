@@ -45,10 +45,7 @@ export function MiniKnob({
       max={max}
       defaultValue={defaultValue ?? Math.round((min + max) / 2)}
       step={step}
-      onValueChange={(next) => {
-        const clamped = Math.max(min, Math.min(max, next));
-        onChange(step >= 1 ? Math.round(clamped) : Number(clamped.toFixed(2)));
-      }}
+      onValueChange={(next) => onChange(next)}
     />
   );
 }

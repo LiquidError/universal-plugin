@@ -33,6 +33,7 @@ export function HardwareKnob({
       </div>
       <KnobRoot
         {...options}
+        center={options.center ?? options.defaultValue} // a double-click goes back to it
         className="knob"
         data-scale={scale}
         style={({ fraction, centerFraction }) => {

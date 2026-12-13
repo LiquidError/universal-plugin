@@ -52,10 +52,21 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
     }
     sendMidi(0x90, midi, velocity);
   };
+  const triggerNow = useRef(triggerOn);
+  triggerNow.current = triggerOn;
 
   const press = (e: React.PointerEvent<HTMLElement>, midi: number, velocity: number) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     held.current.set(e.pointerId, midi);
+    triggerOn(midi, velocity);
+  };
+  // Enter or Space plays the focused pad or key while it is held.
+  const pressKey = (e: React.KeyboardEvent<HTMLElement>, midi: number, velocity: number) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    const k = e.key.toLowerCase();
+    if (e.repeat || held.current.has(k)) return;
+    held.current.set(k, midi);
     triggerOn(midi, velocity);
   };
 
@@ -98,7 +109,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
         const midi = baseMidi + QWERTY_OFFSETS[k];
         if (!held.current.has(k)) {
           held.current.set(k, midi);
-          sendMidi(0x90, midi, 102);
+          triggerNow.current(midi, 102);
         }
       }
     };
@@ -194,6 +205,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
                   className={`hw-pad${p.isRoot ? " root" : ""}${active ? " active" : ""}`}
                   style={{ ["--mode" as string]: p.isRoot ? "var(--chart-3)" : scaleInfo.color }}
                   onPointerDown={(e) => press(e, p.midi, 108)}
+                  onKeyDown={(e) => pressKey(e, p.midi, 108)}
                 >
                   <span>{noteName(p.midi)}</span>
                   <small>{idx + 1}</small>
@@ -208,8 +220,12 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
               return (
                 <div
                   key={midi}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={noteName(midi)}
                   className={`hw-white-key${active ? " active" : ""}`}
                   onPointerDown={(e) => press(e, midi, 100)}
+                  onKeyDown={(e) => pressKey(e, midi, 100)}
                 >
                   {midi % 12 === 0 ? noteName(midi) : ""}
                 </div>
@@ -220,9 +236,13 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
               return (
                 <div
                   key={bk.midi}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={noteName(bk.midi)}
                   className={`hw-black-key${active ? " active" : ""}`}
                   style={{ left: `${bk.leftPct}%`, width: `${bk.widthPct}%` }}
                   onPointerDown={(e) => press(e, bk.midi, 104)}
+                  onKeyDown={(e) => pressKey(e, bk.midi, 104)}
                 />
               );
             })}

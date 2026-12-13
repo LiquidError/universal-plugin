@@ -13,6 +13,9 @@ struct MediaBuffer {
     double sampleRate = 48000.0;
 };
 
+// The longest WAV the plug-in writes (64M float samples, 256 MB) and room for its header and other chunks
+inline constexpr uint64_t kMaxMediaFileBytes = 256ULL * 1024 * 1024 + 64 * 1024;
+
 // Decodes WAV, AIFF/AIFC, MP3, FLAC, or Media Foundation formats into up to 8 float channels.
 bool decodeAudioFile(const std::filesystem::path& path, MediaBuffer& out, std::string& err);
 

@@ -178,6 +178,8 @@ function sanitizeCanvasDoc(raw: CanvasDoc): CanvasDoc {
             fw.toPort === res.toPort
         );
         if (dup) continue;
+        // One rhythm per block: the first is the one that played
+        if (res.kind === "pulse" && fixedWires.some((fw) => fw.kind === "pulse" && fw.toNode === w.toNode)) continue;
         fixedWires.push({
           ...w,
           fromPort: res.fromPort,
@@ -892,7 +894,8 @@ export function connectSockets(
     (s) => ({
       ...s,
       wires: [
-        ...s.wires,
+        // A block plays one rhythm: a second orange cable takes the first one's place
+        ...s.wires.filter((w) => resolved.kind !== "pulse" || w.kind !== "pulse" || w.toNode !== toNode),
         {
           id: uid("w"),
           fromNode,

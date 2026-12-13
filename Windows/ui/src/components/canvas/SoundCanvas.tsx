@@ -236,8 +236,10 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     bpm: 0,
     hostPlaying: false,
   });
+  // Another patch publishes other things in the canvas's probe slots.
+  const ownsPatch = useMemo(() => canvasOwnsPatch(), [studio.code, studio.starterCode, saved]);
   // While the canvas follows Live, show the tempo and playback the engine reports.
-  const following = Boolean(saved.followHost) && studio.engineAlive && canvasOwnsPatch();
+  const following = Boolean(saved.followHost) && studio.engineAlive && ownsPatch;
   const doc = useMemo<CanvasDoc>(
     () => (following ? { ...saved, playing: clock.running, bpm: clock.bpm || saved.bpm } : saved),
     [saved, following, clock.running, clock.bpm]
@@ -248,6 +250,9 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
   const worldRef = useRef<HTMLDivElement>(null);
   const bootedRef = useRef(false);
   const userPannedRef = useRef(false);
+  // Ends the drag under way, if any. The release never arrives once the canvas is gone.
+  const cancelDragRef = useRef<() => void>(() => {});
+  useEffect(() => () => cancelDragRef.current(), []);
 
   // The question is drawn here, so leaving the canvas answers it: nothing is replaced.
   useEffect(() => keepPatchInsteadOfCanvas, []);
@@ -284,14 +289,22 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
   }, [studio.lastImportedMedia]);
 
   // Live can stop a canvas that was started with Play. Once it has, Play is off here too, so the
-  // next press starts it again. Wait a moment: right after a press the engine hasn't answered yet.
+  // next press starts it again. If Live didn't just stop, wait a moment: right after a press the
+  // engine hasn't answered yet.
+  const hostWasPlaying = useRef(false);
   useEffect(() => {
+    const liveStopped = hostWasPlaying.current && !clock.hostPlaying;
+    hostWasPlaying.current = clock.hostPlaying;
     if (!following || clock.hostPlaying || clock.running || !saved.playing) return;
+    if (liveStopped) {
+      setCanvasPlaying(false);
+      return;
+    }
     const t = window.setTimeout(() => setCanvasPlaying(false), 600);
     return () => window.clearTimeout(t);
   }, [following, clock.hostPlaying, clock.running, saved.playing]);
 
-  // 60 Hz live clock reader from V8 canvasClock probe (slots 0..5) and canvasHost (70..72)
+  // 60 Hz live clock reader from V8 canvasClock probe (slots 0..5) and canvasHost (70..73)
   useEffect(() => {
     let raf = 0;
     let lastRev = -1;
@@ -340,10 +353,16 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     doc.sections.findIndex((s) => s.id === activeSec.id)
   );
   const liveSec = doc.sections[clock.sectionIdx] ?? activeSec;
+  const isSectionLive = doc.playing && (doc.playMode === "section" || clock.sectionIdx === activeSecIndex);
 
   // Keyboard shortcuts: Space toggles Play/Pause, Esc cancels draft, Delete removes selected wire
+  const focusedByKey = useRef(false); // :focus-visible can't tell: any key press turns it on
   useEffect(() => {
+    const onPointer = () => {
+      focusedByKey.current = false;
+    };
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Tab") focusedByKey.current = true;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (
@@ -356,6 +375,8 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
         return;
       }
       if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // A control reached with Tab takes Space itself. One that was clicked doesn't: Space plays.
+        if (focusedByKey.current && target?.matches("button, [role='button'], [role='tab'], [role='radio']")) return;
         e.preventDefault();
         e.stopPropagation();
         setCanvasPlaying(!doc.playing);
@@ -373,7 +394,11 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       }
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onPointer, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onPointer, true);
+    };
   }, [selectedWireId, activeSec.id, doc.playing]);
 
   const clientToWorld = (clientX: number, clientY: number) => {
@@ -400,7 +425,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
 
     // Measure every node card's real world-space bounding box once per layout pass
     const nodeRects: WorldRect[] = activeSec.nodes.map((n) => {
-      const el = world.querySelector<HTMLElement>(`[data-node-id="${n.id}"]`);
+      const el = world.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(n.id)}"]`);
       if (el) {
         const r = el.getBoundingClientRect();
         return {
@@ -426,10 +451,10 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     return activeSec.wires
       .map((w) => {
         const aEl = world.querySelector<HTMLElement>(
-          `[data-sock="out:${w.fromNode}:${w.fromPort}"]`
+          `[data-sock="${CSS.escape(`out:${w.fromNode}:${w.fromPort}`)}"]`
         );
         const bEl = world.querySelector<HTMLElement>(
-          `[data-sock="in:${w.toNode}:${w.toPort}"]`
+          `[data-sock="${CSS.escape(`in:${w.toNode}:${w.toPort}`)}"]`
         );
         if (!aEl || !bEl) return null;
         const ar = aEl.getBoundingClientRect();
@@ -572,7 +597,9 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
   // Fit-to-View: space-aware auto-scale & center all nodes comfortably inside viewport
   const fitCanvasToView = () => {
     const vp = viewportRef.current;
-    if (!vp || activeSec.nodes.length === 0) return;
+    // From the store: Tidy has just moved the blocks, and this render's are where they were.
+    const nodes = getActiveSection()?.nodes ?? [];
+    if (!vp || nodes.length === 0) return;
     const vw = vp.clientWidth;
     const vh = vp.clientHeight;
     if (vw < 120 || vh < 120) return;
@@ -581,7 +608,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    for (const n of activeSec.nodes) {
+    for (const n of nodes) {
       const nh = estimateNodeHeight(n.type);
       minX = Math.min(minX, n.x);
       minY = Math.min(minY, n.y);
@@ -751,6 +778,21 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
   // =========================================================================
   // Elastic Drag-to-Wire Patch Cable from Output Socket -> Matching Input Socket
   // =========================================================================
+  const startWireDraft = (socket: HTMLElement, nodeId: string, portId: string, kind: SocketKind, label: string) => {
+    const r = socket.getBoundingClientRect();
+    const start = clientToWorld(r.left + r.width / 2, r.top + r.height / 2);
+    setWireDraft({
+      fromNode: nodeId,
+      fromPort: portId,
+      kind,
+      label,
+      startX: start.x,
+      startY: start.y,
+      curX: start.x,
+      curY: start.y,
+    });
+  };
+
   const handleOutputSocketPointerDown = (
     e: React.PointerEvent<HTMLButtonElement>,
     nodeId: string,
@@ -763,22 +805,11 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     e.preventDefault();
     setSelectedWireId(null);
 
-    const r = e.currentTarget.getBoundingClientRect();
-    const start = clientToWorld(r.left + r.width / 2, r.top + r.height / 2);
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     let dragged = false;
 
-    setWireDraft({
-      fromNode: nodeId,
-      fromPort: portId,
-      kind,
-      label,
-      startX: start.x,
-      startY: start.y,
-      curX: start.x,
-      curY: start.y,
-    });
+    startWireDraft(e.currentTarget, nodeId, portId, kind, label);
 
     const onMove = (ev: PointerEvent) => {
       if (!dragged && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) > 5) {
@@ -788,9 +819,21 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       setWireDraft((prev) => (prev ? { ...prev, curX: cur.x, curY: cur.y } : null));
     };
 
-    const onUp = (ev: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      cancelDragRef.current = () => {};
+    };
+
+    const onCancel = () => {
+      cleanup();
+      setWireDraft(null);
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      cleanup();
 
       if (!dragged) {
         // Keep click-to-wire active until user clicks a matching input socket
@@ -813,6 +856,9 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    cancelDragRef.current = onCancel;
   };
 
   const handleInputSocketClick = (
@@ -953,11 +999,22 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       );
       setWireTick((t) => t + 1);
     };
-    const onUp = () => {
+    const cleanup = () => {
       setGuides({});
       setSpliceTarget(null);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      cancelDragRef.current = () => {};
+    };
+    // The block stays where it is, and no cable is cut for it.
+    const onCancel = () => {
+      cleanup();
+      compileAndPushCanvas(false);
+    };
+    const onUp = () => {
+      cleanup();
       if (currentSpliceWireId) {
         spliceExistingNodeIntoWire(activeSec.id, node.id, currentSpliceWireId);
         window.requestAnimationFrame(() => setWireTick((t) => t + 1));
@@ -967,6 +1024,9 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    cancelDragRef.current = onCancel;
   };
 
   const setNodeParam = (nodeId: string, key: string, value: unknown) => {
@@ -1012,8 +1072,6 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
   // =========================================================================
   const renderNodeControls = (node: CanvasNode) => {
     const p = node.params;
-    const isThisSectionLive =
-      doc.playing && (doc.playMode === "section" || clock.sectionIdx === activeSecIndex);
 
     if (node.type === "beat") {
       const kit = String(p.kit ?? "808") as DrumKitStyle;
@@ -1056,7 +1114,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                     key={lbl}
                     type="button"
                     className={`cbeat-page${page === i ? " active" : ""}${
-                      isThisSectionLive && livePage === i ? " live" : ""
+                      isSectionLive && livePage === i ? " live" : ""
                     }`}
                     aria-pressed={page === i}
                     title={`Show steps ${lbl}${i ? " (every second cycle)" : ""}`}
@@ -1076,7 +1134,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                 <div className="cbeat-steps">
                   {arr.slice(page * 16, page * 16 + 16).map((on, i) => {
                     const dropped = Boolean(on) && !densityKeeps(lane.key, i, densNorm);
-                    const hitPlayhead = isThisSectionLive && livePage === page && clock.step === i;
+                    const hitPlayhead = isSectionLive && livePage === page && clock.step === i;
                     return (
                       <button
                         key={i}
@@ -1760,8 +1818,8 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       return (
         <div className="cnode-body">
           <OledScope
-            playing={doc.playing}
-            engineAlive={studio.engineAlive}
+            playing={doc.playing && ownsPatch}
+            engineAlive={studio.engineAlive && ownsPatch}
             height={54}
           />
           <div className="cnode-knob-row">
@@ -2084,7 +2142,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                         )
                       }
                     >
-                      {[1, 2, 4, 8, 12, 16, 32].map((n) => (
+                      {Array.from({ length: 32 }, (_, i) => i + 1).map((n) => (
                         <option key={n} value={n}>
                           {n}
                         </option>
@@ -2123,8 +2181,8 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                 <div className="canvas-hud-right">
                   <div className="canvas-oled-hud" title="Live Audio Waveform & 16-Band Spectrum">
                     <OledScope
-                      playing={doc.playing}
-                      engineAlive={studio.engineAlive}
+                      playing={doc.playing && ownsPatch}
+                      engineAlive={studio.engineAlive && ownsPatch}
                       compact
                       height={26}
                     />
@@ -2201,6 +2259,53 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                   transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
                 }}
               >
+                {/* Where a cable takes the pointer: below the cards, so a socket can always be reached */}
+                <svg className="canvas-wire-hits-svg" width="1" height="1">
+                  {wirePaths.map((w) => (
+                    <path
+                      key={w.id}
+                      d={w.d}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth="18"
+                      className="canvas-wire-hit"
+                      onPointerEnter={() => setHoveredWireId(w.id)}
+                      onPointerLeave={() =>
+                        setHoveredWireId((cur) => (cur === w.id ? null : cur))
+                      }
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setSelectedWireId(w.id);
+                        setSelectedNodeId(null);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        disconnectWire(activeSec.id, w.id);
+                        setSelectedWireId(null);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedWireId(w.id);
+                        openStudioContextMenu(e.clientX, e.clientY, [
+                          { type: "header", label: "Patch Cable" },
+                          {
+                            label: "Disconnect Cable",
+                            hint: "Del",
+                            danger: true,
+                            onSelect: () => {
+                              disconnectWire(activeSec.id, w.id);
+                              setSelectedWireId(null);
+                            },
+                          },
+                        ]);
+                      }}
+                    >
+                      <title>Click to select cable · Double-click or Right-click to unplug</title>
+                    </path>
+                  ))}
+                </svg>
+
                 {/* SVG Patch Cables Layer (hoverable, selectable, double-click/right-click unplug!) */}
                 <svg className="canvas-wires-svg" width="1" height="1">
                   {wirePaths.map((w) => {
@@ -2236,46 +2341,6 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                             className="canvas-wire-flow"
                           />
                         )}
-                        <path
-                          d={w.d}
-                          fill="none"
-                          stroke="transparent"
-                          strokeWidth="18"
-                          className="canvas-wire-hit"
-                          onPointerEnter={() => setHoveredWireId(w.id)}
-                          onPointerLeave={() =>
-                            setHoveredWireId((cur) => (cur === w.id ? null : cur))
-                          }
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            setSelectedWireId(w.id);
-                            setSelectedNodeId(null);
-                          }}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            disconnectWire(activeSec.id, w.id);
-                            setSelectedWireId(null);
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSelectedWireId(w.id);
-                            openStudioContextMenu(e.clientX, e.clientY, [
-                              { type: "header", label: "Patch Cable" },
-                              {
-                                label: "Disconnect Cable",
-                                hint: "Del",
-                                danger: true,
-                                onSelect: () => {
-                                  disconnectWire(activeSec.id, w.id);
-                                  setSelectedWireId(null);
-                                },
-                              },
-                            ]);
-                          }}
-                        >
-                          <title>Click to select cable · Double-click or Right-click to unplug</title>
-                        </path>
                       </g>
                     );
                   })}
@@ -2534,10 +2599,10 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                             node.type === "filter" ||
                             node.type === "splice") && (
                             <CycleRing
-                              cycle={clock.cycle}
+                              cycle={isSectionLive ? clock.cycle : 0}
                               totalCycles={activeSec.cycles}
-                              phase={clock.phase}
-                              playing={doc.playing}
+                              phase={isSectionLive ? clock.phase : 0}
+                              playing={isSectionLive}
                               size={18}
                             />
                           )}
@@ -2678,6 +2743,10 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
                                           out.label
                                         )
                                       }
+                                      onClick={(e) => {
+                                        // Enter or Space: the cable waits for an input, as after a click
+                                        if (e.detail === 0) startWireDraft(e.currentTarget, node.id, out.id, out.kind, out.label);
+                                      }}
                                     />
                                   </>
                                 )}
@@ -2799,6 +2868,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
         liveCycle={clock.cycle}
         livePhase={clock.phase}
         engineAlive={studio.engineAlive}
+        ownsPatch={ownsPatch}
         hostPlaying={following && clock.hostPlaying}
       />
 

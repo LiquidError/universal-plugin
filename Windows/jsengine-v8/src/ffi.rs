@@ -4,7 +4,7 @@
 
 use std::os::raw::{c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
@@ -58,6 +58,9 @@ pub extern "C" fn JSEngineCreate() -> *mut JSEngine {
         pending_media_writes_count: AtomicUsize::new(0),
         pending_reset: AtomicBool::new(false),
         pending_host_reset: AtomicBool::new(false),
+        requested_compile: AtomicU64::new(0),
+        taken_compile: 0,
+        completed_compile: AtomicU64::new(0),
         midi_producer_lock: Mutex::new(()),
         midi_queue: [[0; 4]; JSE_MIDI_QUEUE],
         midi_queue_head: AtomicU32::new(0),
@@ -115,6 +118,7 @@ pub unsafe extern "C" fn JSEngineSetLibrarySource(
     if let Ok(mut g) = (*e).pending_library.lock() {
         *g = Some(PendingLibrary { source, name });
     }
+    (*e).requested_compile.fetch_add(1, Ordering::Release);
 }
 
 #[no_mangle]
@@ -140,6 +144,7 @@ pub unsafe extern "C" fn JSEngineSetPendingSourceWithDecls(
             decls: decls_arr,
         });
     }
+    (*e).requested_compile.fetch_add(1, Ordering::Release);
 }
 
 #[no_mangle]
@@ -231,10 +236,10 @@ pub unsafe extern "C" fn JSEngineCopyMediaRequests(
         Err(_) => return 0,
     };
     let n = st.media_requests.len().min(cap as usize);
-    for i in 0..n {
-        write_cstr_buf(&mut *out.add(i), &st.media_requests[i]);
+    // The rest stays for the next call: the patch asks for a file only once.
+    for (i, name) in st.media_requests.drain(..n).enumerate() {
+        write_cstr_buf(&mut *out.add(i), &name);
     }
-    st.media_requests.clear();
     n as u32
 }
 
@@ -297,8 +302,15 @@ pub unsafe extern "C" fn JSEngineTakeMediaWrites(e: *mut JSEngine) -> *mut JSEMe
     if e.is_null() {
         return ptr::null_mut();
     }
-    (*e).pending_media_writes_count.store(0, Ordering::Release);
-    (*e).media_writes.swap(ptr::null_mut(), Ordering::AcqRel)
+    let list = (*e).media_writes.swap(ptr::null_mut(), Ordering::AcqRel);
+    // Only these: the patch may be adding one right now.
+    let (mut n, mut w) = (0, list);
+    while !w.is_null() {
+        n += 1;
+        w = (*w).next;
+    }
+    (*e).pending_media_writes_count.fetch_sub(n, Ordering::AcqRel);
+    list
 }
 
 #[no_mangle]
@@ -346,7 +358,25 @@ pub unsafe extern "C" fn JSEngineCopyParamDecls(
 pub unsafe extern "C" fn JSEngineRequestReset(e: *mut JSEngine) {
     if !e.is_null() {
         (*e).pending_reset.store(true, Ordering::Release);
+        (*e).requested_compile.fetch_add(1, Ordering::Release);
     }
+}
+
+/// Windows/include/JSEngineWin.h: which request a status answers.
+#[no_mangle]
+pub unsafe extern "C" fn JSEngineRequestedCompile(e: *mut JSEngine) -> u64 {
+    if e.is_null() {
+        return 0;
+    }
+    (*e).requested_compile.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn JSEngineCompletedCompile(e: *mut JSEngine) -> u64 {
+    if e.is_null() {
+        return 0;
+    }
+    (*e).completed_compile.load(Ordering::Acquire)
 }
 
 #[no_mangle]
@@ -461,19 +491,25 @@ pub unsafe extern "C" fn JSEngineClearMIDI(e: *mut JSEngine) {
 
 #[no_mangle]
 pub unsafe extern "C" fn JSEngineQueueMIDI(e: *mut JSEngine, data: *const u8, length: u32) {
+    JSEngineTryQueueMIDI(e, data, length);
+}
+
+/// Windows/include/JSEngineWin.h: false when the event got no place.
+#[no_mangle]
+pub unsafe extern "C" fn JSEngineTryQueueMIDI(e: *mut JSEngine, data: *const u8, length: u32) -> bool {
     if e.is_null() || data.is_null() || length == 0 || length > 3 {
-        return;
+        return false;
     }
     let eng = &mut *e;
     // Serialize multiple producers (UI keyboard + ControlServer MCP) without blocking render thread
     let _guard = match eng.midi_producer_lock.lock() {
         Ok(g) => g,
-        Err(_) => return,
+        Err(_) => return false,
     };
     let head = eng.midi_queue_head.load(Ordering::Relaxed);
     let tail = eng.midi_queue_tail.load(Ordering::Acquire);
     if head.wrapping_sub(tail) >= JSE_MIDI_QUEUE as u32 {
-        return;
+        return false;
     }
     let slot = (head as usize) % JSE_MIDI_QUEUE;
     eng.midi_queue[slot][0] = length as u8;
@@ -482,6 +518,7 @@ pub unsafe extern "C" fn JSEngineQueueMIDI(e: *mut JSEngine, data: *const u8, le
     eng.midi_queue[slot][3] = if length > 2 { *data.add(2) } else { 0 };
     eng.midi_queue_head
         .store(head.wrapping_add(1), Ordering::Release);
+    true
 }
 
 #[no_mangle]
@@ -504,6 +541,16 @@ pub unsafe extern "C" fn JSEngineDrainQueuedMIDI(e: *mut JSEngine) {
         tail = tail.wrapping_add(1);
     }
     eng.midi_queue_tail.store(tail, Ordering::Release);
+}
+
+/// Windows/include/JSEngineWin.h: how many more events JSEnginePushMIDI takes.
+#[no_mangle]
+pub unsafe extern "C" fn JSEngineMIDIRoom(e: *mut JSEngine) -> u32 {
+    if e.is_null() {
+        return 0;
+    }
+    let eng = &*e;
+    ((eng.midi_buf.len() / JSE_MIDI_RECORD_SIZE) as u32).saturating_sub(eng.midi_count)
 }
 
 #[no_mangle]

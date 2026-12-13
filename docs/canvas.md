@@ -48,7 +48,7 @@ For an empty canvas, open **Library** and choose **Blank Sandbox**. If you have 
 
 **Cyan is sound.** It runs from block to block in the order you connect them, and ends in Live Out. An effect changes what you wire into it and nothing else: put Drive on the bass and the drums stay clean. Several cables into one input are mixed, and you can use as many blocks of a kind as you like.
 
-**Orange is rhythm.** A Beat Grid sends out its steps, with their density and swing. Without an orange cable a block keeps a steady rhythm of its own:
+**Orange is rhythm.** A Beat Grid sends out its steps, with their density and swing. A block follows one grid: a second orange cable into it replaces the first. Without an orange cable a block keeps a steady rhythm of its own:
 
 | Block | With an orange cable | Without |
 |---|---|---|
@@ -57,7 +57,7 @@ For an empty canvas, open **Library** and choose **Blank Sandbox**. If you have 
 | Sub Bass | Eighth notes, resting where the grid is empty | Steady eighth notes |
 | Synth Arp | Its own speed, resting where the grid is empty | Steady, at its own speed |
 | Sample Drop, *Beat* | The grid's kick steps | Four to the floor |
-| Sample Drop, *Chop* | Eighth notes, resting where the grid is empty | Steady eighth notes |
+| Sample Drop, *Chop* | Eighth notes, resting where the grid is empty. A note stops where its slice ends | Steady eighth notes |
 
 A Beat Grid can drive other blocks without being heard itself: leave its Drums output unconnected. A sound wired into its *Kick In* replaces the grid's own kick.
 

@@ -16,21 +16,22 @@ export function loadReplacesOwnPatch(load: PatchLoad): boolean {
   return loadedPatchIsTheUsers();
 }
 
-export function loadPatch(load: PatchLoad) {
+/** Resolves to false when the user's patch couldn't be kept in a file: then it is still the one loaded. */
+export function loadPatch(load: PatchLoad): Promise<boolean> {
   // From a linked patch, always let native look: the last save may not have reached the file. It
   // makes no copy when the file already holds the patch.
   const keep = Boolean(loadedPatch().patchFiles.linked) || loadReplacesOwnPatch(load);
   if ("code" in load) {
     const { stamp } = loadedPatch().libraryFiles;
     const code = stamp ? `${stamp}\n${load.code}` : load.code;
-    if (keep) replacePatch(code);
-    else savePatch(code, { reset: true, reload: true });
+    if (keep) return replacePatch(code);
+    savePatch(code, { reset: true, reload: true });
   } else if ("example" in load) {
-    if (keep) keepPatchThenLoad({ type: "loadExample", name: load.example, library: load.library });
-    else loadExample(load.example, load.library);
-  } else if (keep) {
-    keepPatchThenLoad({ type: "linkPatch", name: load.file });
+    if (keep) return keepPatchThenLoad({ type: "loadExample", name: load.example, library: load.library });
+    loadExample(load.example, load.library);
   } else {
+    if (keep) return keepPatchThenLoad({ type: "linkPatch", name: load.file });
     linkPatch(load.file);
   }
+  return Promise.resolve(true);
 }

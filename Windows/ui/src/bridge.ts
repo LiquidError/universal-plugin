@@ -328,16 +328,18 @@ export function replacePatch(code: string): Promise<boolean> {
   const current = state.code;
   const before = { code: current, savedCode: state.savedCode, codeDirty: state.codeDirty };
   setState({ code, savedCode: code, codeDirty: false });
-  postNative({ type: "replacePatch", code, current });
+  // An agent's, if it asked for this: native refuses it once the agent has stopped waiting.
+  postNative({ type: "replacePatch", code, current, agentRequest: window.__upAgentRequest });
   return new Promise((answer) => replaceAnswers.push({ before, answer }));
 }
 
 /** The same for an example or a saved patch, which native reads itself. */
 export function keepPatchThenLoad(
   load: { type: "loadExample"; name: string; library: string } | { type: "linkPatch"; name: string }
-) {
+): Promise<boolean> {
   postNative({ type: "replacePatch", load, current: state.code });
-  replaceAnswers.push({}); // the page keeps the patch until native sends the other one
+  // Without `before`: the page keeps the patch until native sends the other one.
+  return new Promise((answer) => replaceAnswers.push({ answer }));
 }
 
 export function saveLibrary(code: string, reload = false) {
@@ -496,7 +498,7 @@ export function setChatModel(model: string) {
   });
 }
 
-export function setChatEffort(effort: "low" | "medium" | "high") {
+export function setChatEffort(effort: "low" | "medium" | "high" | "xhigh" | "max") {
   setState({ chat: { ...state.chat, effort } });
   postNative({
     type: "chatSettings",
@@ -567,7 +569,12 @@ export function initNativeBridge(): void {
   w.__setShippedCode = (code: string) => setState({ shippedCode: String(code || "") });
   w.__replaceRefused = () => {
     const refused = replaceAnswers.shift();
-    if (refused?.before) setState(refused.before);
+    if (refused?.before) {
+      // A replacement sent since shows now. If it is refused too, the patch to go back to is this one.
+      const later = replaceAnswers.find((r) => r.before);
+      if (later) later.before = refused.before;
+      else setState(refused.before);
+    }
     refused?.answer?.(false);
   };
   w.__replaceAccepted = () => replaceAnswers.shift()?.answer?.(true);
@@ -895,6 +902,18 @@ export function initNativeBridge(): void {
     return name || "Working";
   };
 
+  /** Why a tool failed, from the result the history keeps: {"error": …} or "ERROR: …". */
+  const failureText = (content: unknown): string | undefined => {
+    if (typeof content !== "string") return undefined;
+    try {
+      const error = (JSON.parse(content) as { error?: unknown } | null)?.error;
+      if (typeof error === "string") return error;
+    } catch {
+      // not JSON
+    }
+    return content.replace(/^ERROR:\s*/, "") || undefined;
+  };
+
   const ensureStreamingAssistant = (msgs: ChatMessage[]): { list: ChatMessage[]; idx: number } => {
     const list = msgs.slice();
     const lastIdx = list.length - 1;
@@ -942,6 +961,12 @@ export function initNativeBridge(): void {
         }
       } else if (ev.ev === "history" && Array.isArray(ev.messages)) {
         const restored: ChatMessage[] = [];
+        // What became of each tool call is in the user message after it.
+        const results = new Map<unknown, Record<string, unknown>>();
+        for (const m of ev.messages) {
+          if (!Array.isArray(m?.content)) continue;
+          for (const b of m.content) if (b?.type === "tool_result") results.set(b.tool_use_id, b);
+        }
         for (let i = 0; i < ev.messages.length; i++) {
           const m = ev.messages[i];
           if (!m || typeof m !== "object") continue;
@@ -958,11 +983,14 @@ export function initNativeBridge(): void {
                 textParts.push(b.text);
               } else if (b.type === "tool_use" && typeof b.name === "string") {
                 const inp = b.input && typeof b.input === "object" ? (b.input as Record<string, unknown>) : undefined;
+                const result = results.get(b.id);
+                const ok = result !== undefined && result.is_error !== true;
                 steps.push({
                   id: typeof b.id === "string" ? b.id : `hstep-${i}-${steps.length}`,
                   name: b.name,
                   label: formatToolLabel(b.name, inp),
-                  status: "done",
+                  status: ok ? "done" : "error",
+                  detail: ok ? undefined : failureText(result?.content),
                 });
               }
             }
@@ -1076,7 +1104,7 @@ export function initNativeBridge(): void {
         const msgs = chat.messages.map((m) => {
           if (!m.streaming) return m;
           const fixedSteps = m.steps?.map((s) =>
-            s.status === "running" ? { ...s, status: stopped ? ("error" as const) : ("done" as const) } : s
+            s.status === "running" ? { ...s, status: stopped || cutOff ? ("error" as const) : ("done" as const) } : s
           );
           const fallbackText =
             !m.text.trim() && !stopped && !cutOff && fixedSteps && fixedSteps.length > 0

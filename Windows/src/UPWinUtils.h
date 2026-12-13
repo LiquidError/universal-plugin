@@ -27,8 +27,9 @@ bool moveIntoPlace(const std::filesystem::path& from, const std::filesystem::pat
 std::string trimStr(const std::string& s);
 std::string normalizeLF(const std::string& s);
 std::string stripCRLF(const std::string& s);
-// False if any of it can't be read. Doesn't keep other programs from replacing the file meanwhile.
-bool readWholeFile(const std::filesystem::path& p, std::string& out);
+// False if any of it can't be read, or if it's longer than `maxBytes`. Doesn't keep other programs from
+// replacing the file meanwhile.
+bool readWholeFile(const std::filesystem::path& p, std::string& out, uint64_t maxBytes = UINT64_MAX);
 // Text that isn't UTF-8, which JSON can't hold, read as Windows' own encoding. In a UTF-8 file with a
 // few wrong bytes only those are replaced.
 std::string ensureUtf8(const std::string& s);

@@ -53,13 +53,14 @@ export function OledScope({
           ctx.lineTo(w, midY);
           ctx.stroke();
 
-          // Pull real 64-sample audio scope from V8 probes[6..69]
+          // Pull real 64-sample audio scope from V8 probes[6..69], a ring: slot 73 says where its oldest is
           const rev = getProbesRevision();
           const rms = engineAlive ? Math.min(1, (liveProbes[5] || 0) * 2.2) : 0;
           if (engineAlive && rev !== lastRev) {
             lastRev = rev;
+            const oldest = liveProbes[73] & 63;
             for (let i = 0; i < 64; i++) {
-              wave[i] = liveProbes[6 + i] || 0;
+              wave[i] = liveProbes[6 + ((oldest + i) & 63)] || 0;
             }
           } else if (playing && !engineAlive) {
             // Standalone browser preview wave

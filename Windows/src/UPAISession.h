@@ -71,6 +71,11 @@ public:
     static std::string loadApiKey(bool gemini);
     static bool storeApiKey(const std::string& key, const std::string& activeModel, bool* storedAsGemini = nullptr);
     static bool deleteApiKey(bool gemini);
+    // The request fields effort and thinking give, apart from the rest of the request. Effort is sent on every
+    // request, whether or not thinking is shown; `withEffort` false once the API has refused `output_config`.
+    static nlohmann::json claudeRequestOptions(const std::string& model, const std::string& effort, bool showThinking,
+                                               bool withEffort = true);
+    static nlohmann::json geminiThinkingConfig(const std::string& effort, bool showThinking);
 
 private:
     void workerTurn(std::string userText, std::string model, std::string effort, bool showThinking);
@@ -87,6 +92,9 @@ private:
     // Whether the turn still belongs to the conversation that is loaded. Not after restoreState().
     bool turnIsCurrentLocked() const { return turnConversation_ == conversation_; }
     void noteWrite(const std::string& toolId, nlohmann::json note);
+    // Gives the page an event of the turn, unless restoreState() has loaded another conversation since the
+    // turn began. False then.
+    bool emitForTurn(const nlohmann::json& event);
 
     AISessionHost host_;
     std::string guide_;
@@ -101,7 +109,11 @@ private:
     uint64_t conversation_ = 0;
     uint64_t turnConversation_ = 0;
 
+    std::function<void(const nlohmann::json& event)> pageEvent_;  // the host's emitEvent
+    std::mutex emitMu_;  // held while an event of a turn is given, and while restoreState() changes the conversation
+
     std::atomic<bool> busy_{false};
+    std::atomic<bool> effortRefused_{false};  // the Anthropic API answered 400 to `output_config`: sent without it from then on
     HttpCancelToken cancelToken_;
     std::thread worker_;
 };

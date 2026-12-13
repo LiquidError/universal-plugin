@@ -359,7 +359,7 @@ export function LibrarySidebar({
               <div className="library-empty-note">
                 {studio.sampleLibrary.files.length === 0
                   ? "Click Load Folder… or pick an Ableton root above to browse and preview your samples."
-                  : lockedCount > 0 && hideLocked
+                  : lockedCount === studio.sampleLibrary.files.length && hideLocked
                   ? `All ${lockedCount} files in this folder are Ableton DRM-locked Pack .aif files. Try Core Library, User Library, or any WAV/FLAC/MP3 folder (or Consolidate a clip in Ableton to WAV).`
                   : "No samples match that search/filter."}
               </div>

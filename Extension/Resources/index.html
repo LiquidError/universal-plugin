@@ -698,7 +698,7 @@
             <button class="try">Why don’t I hear anything?</button>
             <button class="try">Explain what this patch does</button>
           </div>
-          <p class="needkey">Agents need a Gemini or Anthropic API key (usage is billed to your account). <button class="btn" id="chataddkey">Add a key…</button></p>
+          <p class="needkey">Agents need <span class="keykinds">an Anthropic API key</span> (usage is billed to your account). <button class="btn" id="chataddkey">Add a key…</button></p>
         </section>
       </div>
       <div id="transcript"></div>
@@ -763,12 +763,12 @@
   <div class="modal" role="dialog" aria-modal="true" aria-label="Agents">
     <button class="btn icon x" data-close aria-label="Close" title="Close (Esc)"><svg class="i" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     <h2>Agents</h2>
-    <p class="lede">Runs on your own Gemini or Anthropic API key; what it uses is billed to that key's account.</p>
+    <p class="lede">Runs on <span class="keykinds">an Anthropic API key</span> of your own; what it uses is billed to that key's account.</p>
     <div class="sec">
       <div class="row"><span class="lbl">API key<span class="sub" id="keystoragenote">Kept on this Mac, in the plug-in's own container (not in ~/Music). Never shown here.</span></span>
         <span class="keysaved" id="keysaved"><span class="dot ok"></span>saved <button class="btn" id="keyreplace">Replace&hellip;</button></span></div>
-      <div class="keyform" id="keyform" style="margin-top:8px"><input id="chatkey" type="password" placeholder="AIza&hellip; (Gemini) or sk-ant-&hellip; (Claude)" spellcheck="false" autocomplete="off"><button id="chatkeysave" class="btn primary">Save</button></div>
-      <div class="sub" id="keyhint" style="margin-top:6px">No key yet? Make one at <a href="#" data-url="https://aistudio.google.com/apikey">aistudio.google.com</a> or <a href="#" data-url="https://console.anthropic.com/settings/keys">console.anthropic.com</a>.</div>
+      <div class="keyform" id="keyform" style="margin-top:8px"><input id="chatkey" type="password" placeholder="sk-ant-&hellip;" spellcheck="false" autocomplete="off"><button id="chatkeysave" class="btn primary">Save</button></div>
+      <div class="sub" id="keyhint" style="margin-top:6px">No key yet? Make one at <span id="geminikey" hidden><a href="#" data-url="https://aistudio.google.com/apikey">aistudio.google.com</a> or </span><a href="#" data-url="https://console.anthropic.com/settings/keys">console.anthropic.com</a>.</div>
     </div>
     <div class="sec"><div class="lbl">Model<span class="sub">For the next turn; the menu under the prompt switches it too.</span></div><div class="models" id="models"></div></div>
     <div class="sec row"><label class="lbl" for="chatthink">Show agent thinking<span class="sub">A summary in the transcript, as it thinks.</span></label><input type="checkbox" class="switch" id="chatthink"></div>

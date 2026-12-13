@@ -4,7 +4,7 @@ use std::any::Any;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -101,6 +101,11 @@ impl V8Worker {
                         }));
                         false
                     });
+                    // Last, so the status is there for whoever sees the number.
+                    unsafe {
+                        let e = &*engine;
+                        e.completed_compile.store(e.taken_compile, Ordering::Release);
+                    }
                     let mut slot = mu.lock().unwrap();
                     slot.result = res;
                     slot.done = true;
@@ -274,6 +279,12 @@ pub struct JSEngine {
     pub pending_reset: AtomicBool,
     pub pending_host_reset: AtomicBool,
 
+    // Compile requests are numbered: how many there were (each counted after it is in its slot), how
+    // many the worker has taken, and how many of those are done, with their status.
+    pub requested_compile: AtomicU64,
+    pub taken_compile: u64,
+    pub completed_compile: AtomicU64,
+
     // MPSC MIDI queue (multiple producers UI/ControlServer guarded by midi_producer_lock;
     // single render-thread consumer reads lock-free via acquire/release)
     pub midi_producer_lock: Mutex<()>,
@@ -413,6 +424,7 @@ impl JSEngine {
                     let newer = bits != before.to_bits() && same_param;
                     Some(if newer { v.max(d.min).min(d.max) } else { want }.to_bits())
                 };
+                #[allow(deprecated)] // newer versions of Rust call it try_update
                 let was = self.param_values[i].fetch_update(Ordering::Relaxed, Ordering::Relaxed, set);
                 values_changed |= was != Ok(before.to_bits()) || want != before;
             } else if load_f32(&self.param_values[i]) != 0.0 {
@@ -857,6 +869,9 @@ impl JSEngine {
         if deliveries.is_empty() && files_json.is_none() {
             return;
         }
+        if files_json.is_some() {
+            self.media_files_json = files_json.clone(); // for the next context too
+        }
         let ctx_global = match self.v8rt.context.as_ref() {
             Some(c) => c.clone(),
             None => return,
@@ -911,13 +926,15 @@ impl JSEngine {
                         },
                     ) {
                         self.status_set(true, msg);
+                        if self.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+                            return;
+                        }
                     }
                 }
             }
         }
 
         if let Some(files) = files_json {
-            self.media_files_json = Some(files.clone());
             if let (Some(fn_set_g), Some(rt_g)) =
                 (self.v8rt.fn_set_media_files.as_ref(), self.v8rt.rt.as_ref())
             {
@@ -980,13 +997,19 @@ impl JSEngine {
         }
         let frames = frames_req.min(self.max_frames);
 
+        // Before the slots are read: every request counted by now is in one of them.
+        let requested = self.requested_compile.load(Ordering::Acquire);
+        let mut all_taken = true;
+
         if self.pending_reset.swap(false, Ordering::AcqRel) {
             self.teardown_context_on_worker();
             self.needs_rebuild = true;
         }
 
         // Non-blocking try_lock on cross-thread control channels
-        if let Some(lp) = self.pending_library.try_lock().ok().and_then(|mut g| g.take()) {
+        let library = self.pending_library.try_lock().map(|mut g| g.take());
+        all_taken &= library.is_ok();
+        if let Some(lp) = library.ok().flatten() {
             let same = match &self.library_source {
                 Some(cur) => cur == &lp.source,
                 None => lp.source.is_empty(),
@@ -1019,7 +1042,9 @@ impl JSEngine {
             }
         }
 
-        if let Some(p) = self.pending_source.try_lock().ok().and_then(|mut g| g.take()) {
+        let source = self.pending_source.try_lock().map(|mut g| g.take());
+        all_taken &= source.is_ok();
+        if let Some(p) = source.ok().flatten() {
             self.current_source = Some(p.source);
             if let Some(decls) = p.decls {
                 for i in 0..JSE_MAX_PARAMS {
@@ -1031,6 +1056,9 @@ impl JSEngine {
                 }
             }
             self.needs_rebuild = true;
+        }
+        if all_taken {
+            self.taken_compile = requested;
         }
 
         if self.muted && !self.needs_rebuild {
@@ -1048,6 +1076,7 @@ impl JSEngine {
         if isolate.is_execution_terminating() {
             isolate.cancel_terminate_execution();
         }
+        self.sync_transport_to_v8(); // before anything of this block runs: init() may read it
 
         if self.needs_rebuild {
             self.needs_rebuild = false;
@@ -1058,8 +1087,13 @@ impl JSEngine {
             }
         }
 
+        // After each step that runs a script: once that has filled the heap, nothing more runs in there.
         if self.ctx_usable {
             self.drain_media_in_scope(&mut isolate);
+            if self.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+                self.v8rt.isolate = Some(isolate);
+                return false;
+            }
         }
 
         if self.pending_host_reset.swap(false, Ordering::AcqRel) && self.ctx_usable {
@@ -1083,6 +1117,10 @@ impl JSEngine {
                 ) {
                     self.status_set(true, msg);
                 }
+            }
+            if self.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
+                self.v8rt.isolate = Some(isolate);
+                return false;
             }
         }
 
@@ -1118,7 +1156,6 @@ impl JSEngine {
             }
         }
         self.sync_params_to_v8();
-        self.sync_transport_to_v8();
 
         // Execute process(inputs, outputs, frames, midi, midiCount) without cloning Globals
         let t0 = Instant::now();

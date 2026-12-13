@@ -869,7 +869,7 @@ export function extractCanvasDoc(code: string): CanvasDoc | null {
     .replace(/\*\\\//g, "*/");
   try {
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.version === 1 && Array.isArray(parsed.sections) && parsed.sections.length > 0) {
+    if (parsed && parsed.version === 1 && Array.isArray(parsed.sections)) {
       return normalizeDoc(parsed as CanvasDoc);
     }
   } catch {

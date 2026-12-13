@@ -793,6 +793,13 @@ body,
   color: var(--muted-text);
 }
 
+.hw-pad:focus-visible,
+.hw-white-key:focus-visible,
+.hw-black-key:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -3px;
+}
+
 .hw-pad:hover {
   background: var(--surface-raised);
   border-color: var(--mode);
@@ -1427,6 +1434,10 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-y: auto;
+}
+.composer-popover > * {
+  flex: none;
 }
 
 .popover-section-label {
@@ -1701,6 +1712,7 @@ body,
   opacity: 0;
   transition: opacity 100ms ease, background 100ms ease;
 }
+.canvas-tab-close:focus-visible,
 .canvas-tab:hover .canvas-tab-close,
 .canvas-tab[aria-selected="true"] .canvas-tab-close {
   opacity: 1;
@@ -2056,7 +2068,8 @@ body,
   top: 0;
   transform-origin: 0 0;
 }
-.canvas-wires-svg {
+.canvas-wires-svg,
+.canvas-wire-hits-svg {
   position: absolute;
   left: 0;
   top: 0;
@@ -3263,6 +3276,9 @@ body,
 /* Cable Layer Above Background + Floating Midpoint Unplug Pill */
 .canvas-wires-svg {
   z-index: 6;
+}
+.canvas-wire-hits-svg {
+  z-index: 4;
 }
 .cnode-card {
   z-index: 5;

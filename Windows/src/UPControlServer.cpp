@@ -148,7 +148,16 @@ void ControlServer::startLocked(std::unique_lock<std::mutex>& lk) {
     authToken_ = token;
     port_.store(boundPort);
     running_.store(true);
-    thread_ = std::thread([this, s]() { serverLoop(static_cast<uintptr_t>(s)); });
+    try {
+        thread_ = std::thread([this, s]() { serverLoop(static_cast<uintptr_t>(s)); });
+    } catch (const std::system_error&) {
+        // Nothing serves the port: the next plug-in added tries again.
+        running_.store(false);
+        closesocket(s);
+        removePortFile();
+        port_.store(0);
+        authToken_.clear();
+    }
     (void)lk;
 }
 
@@ -316,7 +325,8 @@ bool ControlServer::validateSecurityHeaders(const HttpRequest& req, uint16_t por
         return false;
     }
     // 4. Require JSON Content-Type on POST
-    if (req.method == "POST" && req.contentType.find("application/json") == std::string::npos) {
+    // The media type itself, not a parameter that mentions it
+    if (req.method == "POST" && trimStr(req.contentType.substr(0, req.contentType.find(';'))) != "application/json") {
         errCode = 415;
         errMsg = "POST requires Content-Type: application/json";
         return false;

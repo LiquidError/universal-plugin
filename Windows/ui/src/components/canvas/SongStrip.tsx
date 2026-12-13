@@ -16,6 +16,7 @@ interface SongStripProps {
   liveCycle: number;
   livePhase: number;
   engineAlive?: boolean;
+  ownsPatch: boolean; // the patch that plays is this canvas: only then are the probes its own
   hostPlaying?: boolean; // Live drives playback: these buttons choose what plays, not when
 }
 
@@ -59,10 +60,11 @@ export function SongStrip({
   liveCycle,
   livePhase,
   engineAlive = false,
+  ownsPatch,
   hostPlaying = false,
 }: SongStripProps) {
   const totalCycles = doc.sections.reduce((acc, s) => acc + Math.max(1, s.cycles), 0);
-  const totalSecs = Math.round((totalCycles * 4 * 60) / Math.max(60, doc.bpm));
+  const totalSecs = Math.round((totalCycles * 4 * 60) / (doc.bpm > 0 ? doc.bpm : 120));
   const mm = Math.floor(totalSecs / 60);
   const ss = String(totalSecs % 60).padStart(2, "0");
 
@@ -108,8 +110,8 @@ export function SongStrip({
 
         <div className="strip-monitor-col">
           <OledScope
-            playing={doc.playing}
-            engineAlive={engineAlive}
+            playing={doc.playing && ownsPatch}
+            engineAlive={engineAlive && ownsPatch}
             compact
             mode="spectrum"
             height={28}

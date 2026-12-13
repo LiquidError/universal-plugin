@@ -63,6 +63,8 @@ public:
     void onMediaDecoded(const std::string& name, const std::string& err) override;
     void onParamDeclsChanged() override;
     void onHostLog(const std::string& line) override;
+    void onEngineLog(const std::string& text) override;
+    void onEngineStatus(const std::string& status, bool isError, const std::string& libraryError) override;
     void onChatEvent(const nlohmann::json& ev) override;
     std::shared_ptr<UiAgentChannel> uiAgentChannel() override;
 
@@ -101,6 +103,7 @@ private:
     void onTimerLive();
     void onTimerLoadAnim();
     void paintLoadingSplash(HWND hwnd);
+    HRESULT startupFailed(HRESULT hr);
     void styleHostFrameWindow(HWND root);
     void dedupeHostFrameTitle(HWND root);
     void drainUIQueue();
@@ -125,6 +128,7 @@ private:
 
     bool pageReady_ = false;
     uint32_t loadAnimFrame_ = 0;
+    std::wstring startupError_;
     bool engineAlive_ = false;
     bool engineAlivePushed_ = false;
     uint64_t lastDeclsGen_ = 0;

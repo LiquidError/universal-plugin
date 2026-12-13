@@ -3,6 +3,7 @@ import { Button } from "@ui-sdk/react/button";
 import { Switch } from "@ui-sdk/react/switch";
 import {
   getProbesRevision,
+  isEngineAlive,
   liveProbes,
   panicAllNotesOff,
   sendMidi,
@@ -130,15 +131,18 @@ export function SignalStage({
 
             const notes = activeNotesRef.current;
             let drewLive = false;
+            const live = rev > 0 && isEngineAlive(); // an engine that is off leaves its last probes behind
 
-            if (isCanvasPatch && rev > 0) {
+            if (isCanvasPatch && live) {
               // Canvas DSP layout: liveProbes[0..5] = canvasClock (slot 4 = filterNorm, slot 5 = rms),
-              // liveProbes[6..69] = 64-sample bipolar audio waveform (canvasWave).
-              const WAVE_OFFSET = 6;
+              // liveProbes[6..69] = 64-sample bipolar audio waveform (canvasWave), a ring: slot 73
+              // says where its oldest sample is.
               const WAVE_LEN = 64;
+              const oldest = liveProbes[73] & 63;
+              const waveAt = (i: number) => liveProbes[6 + ((oldest + i) & 63)] || 0;
               let wavePeak = 0;
               for (let i = 0; i < WAVE_LEN; i++) {
-                const a = Math.abs(liveProbes[WAVE_OFFSET + i] || 0);
+                const a = Math.abs(waveAt(i));
                 if (a > wavePeak) wavePeak = a;
               }
               const rms = Math.max(0, Math.min(1, liveProbes[5] || 0));
@@ -148,8 +152,8 @@ export function SignalStage({
                 // Trigger on a rising zero-crossing within the first 20 samples to stabilize the trace
                 let start = 0;
                 for (let i = 1; i <= 20; i++) {
-                  const prev = liveProbes[WAVE_OFFSET + i - 1] || 0;
-                  const curr = liveProbes[WAVE_OFFSET + i] || 0;
+                  const prev = waveAt(i - 1);
+                  const curr = waveAt(i);
                   if (prev <= 0 && curr > 0) {
                     start = i;
                     break;
@@ -166,7 +170,7 @@ export function SignalStage({
                 let prevX = 0;
                 let prevY = h / 2;
                 for (let i = 0; i < displayCount; i++) {
-                  const raw = liveProbes[WAVE_OFFSET + start + i] || 0;
+                  const raw = waveAt(start + i);
                   const s = Math.max(-1.05, Math.min(1.05, raw));
                   const x = (i / (displayCount - 1)) * w;
                   const y = h / 2 - s * (h * 0.42);
@@ -184,7 +188,7 @@ export function SignalStage({
                 ctx.stroke();
                 drewLive = true;
               }
-            } else if (!isCanvasPatch && probeWindowOffset >= 0 && rev > 0) {
+            } else if (!isCanvasPatch && probeWindowOffset >= 0 && live) {
               const count = 256;
               let wavePeak = 0;
               for (let i = 0; i < count; i++) {
