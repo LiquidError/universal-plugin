@@ -48,7 +48,8 @@ public:
     virtual void onLibraryFilesChanged() = 0;
     virtual void onMediaFilesChanged() = 0;
     virtual void onMediaFileModified(const std::string& name) = 0;
-    virtual void onMediaDecoded(const std::string& name, const std::string& err) = 0;
+    // gen: the name's mediaGeneration() when the decode began. An error is only still news while it is the same.
+    virtual void onMediaDecoded(const std::string& name, const std::string& err, uint64_t gen) = 0;
     virtual void onParamDeclsChanged() = 0;
     virtual void onHostLog(const std::string& line) = 0;
     // These two only from the main thread (pollEngineMaintenance): the view uses them without posting.
@@ -199,6 +200,8 @@ public:
     // Media helpers for UI realm + real-time sample audition through DAW audio out
     // null while the sample is being decoded: onMediaDecoded() tells when to ask again.
     nlohmann::json mediaDataForUI(const std::string& name);
+    // Bumped when an import or a change on disk puts other audio under the name.
+    uint64_t mediaGeneration(const std::string& name);
     bool writeMediaFromBase64(const std::string& name, const std::vector<std::string>& b64Channels, double sr);
     void cacheAndDeliverMedia(const std::string& name, const MediaBuffer& mb);
     void triggerPreviewAudio(const MediaBuffer& mb);

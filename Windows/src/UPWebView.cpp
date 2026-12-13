@@ -1331,10 +1331,12 @@ void UPWebView::onMediaFilesChanged() { postUI([this]() { pushMediaFiles(); }); 
 void UPWebView::onMediaFileModified(const std::string& name) {
     postUI([this, name]() { if (pageReady_) callPageString("__mediaChanged", name); });
 }
-void UPWebView::onMediaDecoded(const std::string& name, const std::string& err) {
-    postUI([this, name, err]() {
+void UPWebView::onMediaDecoded(const std::string& name, const std::string& err, uint64_t gen) {
+    postUI([this, name, err, gen]() {
         if (!pageReady_ || !mediaWanted_.count(name)) return;
-        if (err.empty()) return pushMediaData(name);
+        // An import may have put new audio under the name since this decode began (and failed): then the
+        // error is about audio that's gone, and the page gets what is there now.
+        if (err.empty() || plugin_->mediaGeneration(name) != gen) return pushMediaData(name);
         mediaWanted_.erase(name);
         callPageString("__setMedia", json({{"name", name}, {"error", err}, {"channels", json::array()}, {"frames", 0}, {"sampleRate", 0}}).dump());
     });

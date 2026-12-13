@@ -1762,7 +1762,7 @@ void UPVst3Plugin::mediaWorkerLoop() {
         if (again) continue;
         lk.unlock();
         // Not current: the page asks again, and gets what is there now.
-        notifyObserver([&](IPluginViewObserver* o) { o->onMediaDecoded(name, ok || !current ? "" : err); });
+        notifyObserver([&](IPluginViewObserver* o) { o->onMediaDecoded(name, ok || !current ? "" : err, gen); });
         lk.lock();
     }
 }
@@ -1878,6 +1878,12 @@ void UPVst3Plugin::serviceMediaRequests() {
         JSEngineFreeMediaWrite(w);
         w = next;
     }
+}
+
+uint64_t UPVst3Plugin::mediaGeneration(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mediaMu_);
+    auto it = mediaGen_.find(name);
+    return it == mediaGen_.end() ? 0 : it->second;
 }
 
 json UPVst3Plugin::mediaDataForUI(const std::string& name) {

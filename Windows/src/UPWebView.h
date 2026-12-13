@@ -60,7 +60,7 @@ public:
     void onLibraryFilesChanged() override;
     void onMediaFilesChanged() override;
     void onMediaFileModified(const std::string& name) override;
-    void onMediaDecoded(const std::string& name, const std::string& err) override;
+    void onMediaDecoded(const std::string& name, const std::string& err, uint64_t gen) override;
     void onParamDeclsChanged() override;
     void onHostLog(const std::string& line) override;
     void onEngineLog(const std::string& text) override;
