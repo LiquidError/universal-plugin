@@ -43,6 +43,8 @@ The download is not code-signed yet, so Windows may warn you about it.
 
 To uninstall, delete `C:\Program Files\Common Files\VST3\UniversalPlugin.vst3`. Your patches, libraries and samples stay in `Music\Universal Plug-In\`.
 
+The plug-in also keeps a few files of its own in `%LOCALAPPDATA%\UniversalPlugin\`: the editor's browser data (`WebView2\`), your settings (`prefs.json`, `ui-mode.txt`), your agent API keys (`anthropic-api-key`, `gemini-api-key`, encrypted for your Windows account), and a `server-<number>.json` for each DAW that has the plug-in open, which the MCP server reads to find it. Delete that folder too to remove everything, your API keys included.
+
 To build it yourself, see [Windows/README.md](Windows/README.md).
 
 ## A first minute

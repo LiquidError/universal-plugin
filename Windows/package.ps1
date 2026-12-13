@@ -64,6 +64,10 @@ UNINSTALL
 ---------
 Delete C:\Program Files\Common Files\VST3\UniversalPlugin.vst3.
 Your patches, libraries, and media stay safe in %USERPROFILE%\Music\Universal Plug-In\.
+The plug-in's own files are in %LOCALAPPDATA%\UniversalPlugin\: the editor's browser
+data (WebView2), your settings (prefs.json, ui-mode.txt), your agent API keys (encrypted for your Windows account), and a
+server-<number>.json for each DAW that has the plug-in open (the MCP server reads it).
+Delete that folder too to remove everything, your API keys included.
 
 LICENSE
 -------

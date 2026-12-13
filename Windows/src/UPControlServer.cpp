@@ -86,9 +86,39 @@ void ControlServer::unregisterTarget(const std::string& id) {
     }
 }
 
+// Gone = Windows says no process has that id, or the one that has it has exited (an ended process stays
+// openable while anything holds a handle to it). A process this one may not open (another user's, a
+// protected one) counts as running, so its file stays. Without SYNCHRONIZE the wait fails, and every
+// process would look running.
+static bool processIsGone(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;
+    const bool exited = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+    CloseHandle(h);
+    return exited;
+}
+
+int ControlServer::removeDeadPortFiles(const fs::path& dir) {
+    int removed = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (name.size() <= 12 || name.compare(0, 7, L"server-") != 0 || name.compare(name.size() - 5, 5, L".json") != 0) continue;
+        const std::wstring digits = name.substr(7, name.size() - 12);
+        // Only the form writePortFile() writes: no leading zero, at most 10 digits.
+        if (digits.size() > 10 || digits[0] == L'0' || digits.find_first_not_of(L"0123456789") != std::wstring::npos) continue;
+        const unsigned long long pid = std::stoull(digits);
+        if (pid == 0 || pid > 0xFFFFFFFFull || pid == GetCurrentProcessId() || !processIsGone(static_cast<DWORD>(pid))) continue;
+        std::error_code rmErr;
+        if (fs::remove(it->path(), rmErr)) removed++;
+    }
+    return removed;
+}
+
 bool ControlServer::writePortFile(uint16_t port, const std::string& token) {
     fs::path dir = localAppDataDir();
     if (dir.empty()) return false;
+    removeDeadPortFiles(dir);
     fs::path f = dir / ("server-" + std::to_string(GetCurrentProcessId()) + ".json");
     json j = {
         {"pid", GetCurrentProcessId()},

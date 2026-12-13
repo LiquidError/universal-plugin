@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,9 @@ public:
     // Pure helpers exposed for unit testing
     static bool parseHttpRequest(const std::string& raw, size_t maxBodyBytes, HttpRequest& out, int& errCode, std::string& errMsg);
     static bool validateSecurityHeaders(const HttpRequest& req, uint16_t port, const std::string& expectedToken, int& errCode, std::string& errMsg);
+    // Deletes the server-<pid>.json files in dir whose process has ended (a crashed or killed DAW never
+    // deletes its own). Returns how many it deleted.
+    static int removeDeadPortFiles(const std::filesystem::path& dir);
 
 private:
     struct TargetEntry {

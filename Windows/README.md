@@ -56,7 +56,7 @@ Add this to your MCP client's configuration:
 
 It finds every running instance of the plug-in. A client can read and edit patches and libraries, set parameters, play notes, and build on the canvas (`canvas_act`). The canvas needs the plug-in's window open in Studio.
 
-The server talks to the plug-in on this computer only, at `127.0.0.1` on the first free port from 47290 to 47310. Each session has its own access token, stored in `%LOCALAPPDATA%\UniversalPlugin\server-<pid>.json`, and requests from web pages are rejected.
+The server talks to the plug-in on this computer only, at `127.0.0.1` on the first free port from 47290 to 47310. Each session has its own access token, stored in `%LOCALAPPDATA%\UniversalPlugin\server-<pid>.json` (the next server to start deletes those of processes that have ended, which a crashed DAW leaves behind), and requests from web pages are rejected.
 
 ## API keys
 

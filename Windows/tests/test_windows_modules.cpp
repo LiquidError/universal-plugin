@@ -847,6 +847,53 @@ static std::string rawLoopbackHttp(uint16_t port, const std::string& reqBytes) {
     return resp;
 }
 
+// A DAW that crashed leaves its server-<pid>.json behind: the next server to start deletes those of processes
+// that are gone, and nothing else.
+static void testDeadPortFilesRemoved() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("up_portfiles_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    // A pid that was a process a moment ago and is no longer one, and one of another process that runs.
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{}, live{};
+    wchar_t cmd[] = L"cmd.exe /c exit 0";
+    wchar_t waitCmd[] = L"cmd.exe /c pause";
+    DWORD deadPid = 0;
+    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 10000);
+        deadPid = pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    const bool liveStarted = CreateProcessW(nullptr, waitCmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                                            nullptr, nullptr, &si, &live) != 0;
+    CHECK(deadPid != 0 && liveStarted, "the test starts a process that ends and one that runs");
+    const auto put = [&](const std::string& name) { std::ofstream(dir / name) << "{}"; };
+    const std::string mine = "server-" + std::to_string(GetCurrentProcessId()) + ".json";
+    const std::string dead = "server-" + std::to_string(deadPid) + ".json";
+    const std::string other = "server-" + std::to_string(live.dwProcessId) + ".json";
+    const std::string padded = "server-0" + std::to_string(deadPid) + ".json";
+    put(mine);
+    put(dead);
+    put(other);
+    put(padded);
+    put("server-notapid.json");
+    put("other.json");
+    const int removed = up::ControlServer::removeDeadPortFiles(dir);
+    CHECK(removed == 1 && !fs::exists(dir / dead), "a gone process's server file is deleted");
+    CHECK(fs::exists(dir / mine) && fs::exists(dir / other), "a running process's server file stays");
+    CHECK(fs::exists(dir / padded), "a name the plug-in never writes (a leading zero) stays");
+    if (liveStarted) {
+        TerminateProcess(live.hProcess, 0);
+        CloseHandle(live.hThread);
+        CloseHandle(live.hProcess);
+    }
+    CHECK(fs::exists(dir / "server-notapid.json") && fs::exists(dir / "other.json"), "files not named server-<pid>.json stay");
+    fs::remove_all(dir, ec);
+}
+
 // A client that sends a request a byte at a time must not keep the DAW waiting when the plug-in goes.
 static void testControlServerStops() {
     auto& srv = up::ControlServer::instance();
@@ -1230,6 +1277,7 @@ int main() {
     testHttpClient();
     testControlServerSecurity();
     testControlServerStops();
+    testDeadPortFilesRemoved();
     testAISessionTurnEvents();
     testAISessionEffort();
     testMidiBlockFullOfNotes();
