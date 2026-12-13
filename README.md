@@ -71,6 +71,17 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = synth.value; }
 
 That is an eight-voice synth with a knob. Change `saw()` to `pulse(0.3)`, press Ctrl+S, and the next note has the new sound.
 
+## Known issues
+
+- The canvas has limits of its own: it ignores incoming audio, plays 4/4 only and refuses feedback cables. See [its current limits](docs/canvas.md#current-limits).
+- Loading an example or a saved patch over MCP replaces the current patch without keeping a copy.
+- The latest fixes haven't been tried in a DAW yet. That includes reopening a set with a sample while the plug-in window is closed, turning knobs while notes play, and Stop while the agent works.
+- One very large single operation can still close the DAW.
+- A save from the editor at the exact moment of a library switch from the library menu can write the previous library's `@library` line.
+- The agent's effort setting is now sent to the Anthropic API with every request (and dropped if the API refuses it). This hasn't been checked against the live API.
+- Building: `Windows\fetch-deps.ps1` downloads the WebView2 SDK without checking its hash.
+- macOS: the sources haven't been rebuilt or tested with this fork's changes, and they drop sample requests past 32 waiting.
+
 ## Documentation
 
 - [The Sound Canvas](docs/canvas.md): the idea, the blocks, how it compiles, and its current limits
