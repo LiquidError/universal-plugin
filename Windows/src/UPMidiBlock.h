@@ -23,7 +23,14 @@ public:
         if (count_ == kMax) {  // full: a note takes the place of the last controller point
             if (!isNote(bytes[0])) return;
             while (at > 0 && isNote(events_[at - 1].bytes[0])) at--;
-            if (at-- == 0) return;
+            if (at == 0) {  // only notes: the end of one takes the place of the last that starts
+                const bool ends = (bytes[0] & 0xF0) == 0x80 || length < 3 || bytes[2] == 0;  // as isNoteOff reads it once stored
+                if (!ends) return;
+                at = count_;
+                while (at > 0 && isNoteOff(events_[at - 1])) at--;
+                if (at == 0) return;
+            }
+            at--;
         } else {
             count_++;
         }

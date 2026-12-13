@@ -419,9 +419,20 @@ UPWebView::UPWebView(UPVst3Plugin* plugin)
         std::unique_lock<std::mutex> plk(pending->mu);
         bool finished = pending->cv.wait_for(plk, std::chrono::milliseconds(timeoutMs), [&]() { return pending->done; });
         if (!finished) {
-            std::lock_guard<std::mutex> lk(hub->mu);
-            hub->pending.erase(reqId);
-            return {{"ok", false}, {"error", "No answer from the Studio window in time. It may still have been done: read the state before trying again."}};
+            bool started = false;
+            {
+                std::lock_guard<std::mutex> lk(hub->mu);
+                started = pending->started;
+                if (!started) hub->pending.erase(reqId);  // a replacement it asked for can't begin now
+            }
+            // Begun: it is done on the UI thread and then answered, so a state read now could run before it.
+            if (started) finished = pending->cv.wait_for(plk, std::chrono::seconds(15), [&]() { return pending->done; });
+            if (!finished) {
+                std::lock_guard<std::mutex> lk(hub->mu);
+                hub->pending.erase(reqId);
+                if (started) return {{"ok", false}, {"error", "The Studio window began replacing the patch and hasn't answered yet. Read the state in a moment, before trying again."}};
+                return {{"ok", false}, {"error", "No answer from the Studio window in time. It may still have been done: read the state before trying again."}};
+            }
         }
         return pending->result;
     };
@@ -1432,24 +1443,31 @@ void UPWebView::handleBridgeMessage(const json& msg) {
         // A canvas or a preset comes as code, an example or a saved patch as a name.
         std::string err;
         const json load = msg.value("load", json());
-        const std::string linked = plugin_->files() ? plugin_->files()->linkedPatch() : "";
+        // With the text it was read with: an edit made outside while the other one loads is still reported.
+        const FileSyncWin::LinkedPatchState linked = plugin_->files() ? plugin_->files()->linkedPatchState() : FileSyncWin::LinkedPatchState{};
         const std::string agentRequest = msg.value("agentRequest", "");
         bool expired = false;  // the agent was told there was no answer in time
         if (!agentRequest.empty() && agentHub_) {
+            // Checked and marked under the lock the agent's timeout takes: timed out before this, the
+            // replacement never starts; after it, the agent waits for its answer instead of being told none came.
             std::lock_guard<std::mutex> lk(agentHub_->mu);
-            expired = !agentHub_->pending.count(agentRequest);
+            const auto it = agentHub_->pending.find(agentRequest);
+            expired = it == agentHub_->pending.end();
+            if (!expired) it->second->started = true;
         }
         if (expired || !plugin_->setPatchAside(msg.value("current", ""), err)) {
             callPageFunction("__replaceRefused", json::array());
         } else if (load.is_object()) {
-            callPageFunction("__replaceAccepted", json::array());
             const std::string name = load.value("name", "");
             bool loaded = load.value("type", "") == "linkPatch"
                               ? plugin_->linkPatchFile(name, true)
                               : plugin_->loadExamplePatch(name, load.value("library", ""), true);
-            if (!loaded) {
-                plugin_->files()->setLinkedPatch(linked);
+            if (loaded) {
+                callPageFunction("__replaceAccepted", json::array());
+            } else {
+                plugin_->files()->setLinkedPatch(linked.name, linked.known);
                 err = "Could not open " + name + ". Your patch is still loaded.";
+                callPageFunction("__replaceRefused", json::array());
             }
         } else {
             callPageFunction("__replaceAccepted", json::array());
@@ -1568,8 +1586,10 @@ bool UPWebView::handleFileMessage(const std::string& type, const json& msg) {
             if (name.size() < 3 || name.rfind(".js") != name.size() - 3) name += ".js";
             std::string err;
             if (files->createPatch(name, code)) {
-                files->setLinkedPatch(name, code);
-                err = plugin_->savePatchCode(code, {});
+                SavePatchOptions opts;
+                opts.writeIfLinked = false;  // createPatch wrote it; writing it again fails if another program opened it
+                opts.linkAs = name;          // linked under the same lock as the code goes in
+                err = plugin_->savePatchCode(code, opts);
             } else {  // the patch that's loaded keeps its code: this was to go in another file
                 err = "Not saved: patches/" + name + " could not be made. There may be one with that name already.";
                 plugin_->setUnsavedCode(false, code, plugin_->currentSourceCode());
@@ -1839,7 +1859,11 @@ bool UPWebView::handleMediaMessage(const std::string& type, const json& msg) {
         // The copy is what is read, and it takes the name once it has been: a file that can't be played must
         // not replace one that can, and what plays is what the folder holds.
         fs::path from = src;
-        if (!inPlace && fs::file_size(src, sizeEc) <= kMaxMediaFileBytes && !sizeEc) {
+        if (!inPlace) {
+            // Never read where it is: by then it may be another file, and the folder wouldn't hold what plays.
+            const auto size = fs::file_size(src, sizeEc);
+            if (sizeEc) return failed("the file could not be read: another program may have it open");
+            if (size == 0 || size > kMaxMediaFileBytes) return failed("audio file is empty or larger than 256 MB");
             from = stagingPathFor(dst);
             from += dst.extension();  // it says which kind it is
             ec.clear();
@@ -1850,10 +1874,10 @@ bool UPWebView::handleMediaMessage(const std::string& type, const json& msg) {
         }
         std::string decErr;
         if (!decodeAudioFile(from, mb, decErr)) {
-            if (from != src) fs::remove(from, ec);
+            if (!inPlace) fs::remove(from, ec);
             return failed(decErr);
         }
-        if (from != src && !moveIntoPlace(from, dst, true)) {
+        if (!inPlace && !moveIntoPlace(from, dst, true)) {
             fs::remove(from, ec);
             return failed(kNotCopied);
         }

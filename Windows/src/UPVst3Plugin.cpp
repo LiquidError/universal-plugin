@@ -357,20 +357,27 @@ void UPVst3Plugin::setupFileSyncCallbacks() {
     files_->onLibraryListChanged = [this]() {
         notifyObserver([](IPluginViewObserver* o) { o->onLibraryFilesChanged(); });
     };
-    files_->onLinkedPatchChanged = [this](const std::string& src, bool removed) {
-        if (removed) {
-            pushHostLog("[files] " + files_->linkedPatch() + " was removed \u2014 unlinked, keeping code");
-            files_->setLinkedPatch("");
+    files_->onLinkedPatchChanged = [this](const std::string& text, bool removed) {
+        if (removed) {  // already unlinked by the poll, so a patch linked since stays linked
+            pushHostLog("[files] " + text + " was removed \u2014 unlinked, keeping code");
             notifyObserver([](IPluginViewObserver* o) { o->onPatchFilesChanged(); });
             return;
         }
-        adoptLibraryStampIn(src, true);
+        const std::string& src = text;
+        std::string name;
         {
+            // A link, an example or a project loaded since the poll read the file holds loadMu_, and a save
+            // holds stateMu_: once either has changed the link or its text, this text is no longer the file's.
+            std::lock_guard<std::mutex> loading(loadMu_);
+            if (!files_->linkedTextIs(src)) return;
+            adoptLibraryStampIn(src, true);
             std::lock_guard<std::mutex> lk(stateMu_);
+            if (!files_->linkedTextIs(src)) return;
             setSourceLocked(src);
             JSEngineSetPendingSource(engine_, src.c_str());
+            name = files_->linkedPatch();
         }
-        pushHostLog("[files] " + files_->linkedPatch() + " changed on disk \u2014 reloaded");
+        pushHostLog("[files] " + name + " changed on disk \u2014 reloaded");
         notifyObserver([&](IPluginViewObserver* o) { o->onCodeChanged(src, true, false); });
     };
     files_->onPatchListChanged = [this]() {
@@ -439,6 +446,7 @@ void UPVst3Plugin::setupAISession() {
     };
     host.applyAndSave = [this](const std::string& file, const std::string& code) -> json {
         bool isLib = (file == "library");
+        const uint64_t mark = requestMark();
         std::string before = editorCode(isLib);
         std::string synErr;
         std::string applied = code;
@@ -456,13 +464,14 @@ void UPVst3Plugin::setupAISession() {
         if (!synErr.empty()) {
             return {{"ok", false}, {"status", synErr}, {"isError", true}, {"libraryError", isLib ? synErr : ""}, {"before", before}, {"after", applied}};
         }
-        json res = waitForCompileResult(1200, isLib);
+        json res = waitForCompileResult(1200, isLib, mark);
         res["before"] = before;
         res["after"] = applied;
         return res;
     };
     host.editAndSave = [this](const std::string& file, const std::string& oldText, const std::string& newText) -> json {
         bool isLib = (file == "library");
+        const uint64_t mark = requestMark();
         std::string cur = editorCode(isLib);
         auto pos = cur.find(oldText);
         if (oldText.empty() || pos == std::string::npos) {
@@ -486,7 +495,7 @@ void UPVst3Plugin::setupAISession() {
         if (!synErr.empty()) {
             return {{"ok", false}, {"count", 1}, {"status", synErr}, {"isError", true}, {"libraryError", isLib ? synErr : ""}, {"before", cur}, {"after", updated}};
         }
-        json res = waitForCompileResult(1200, isLib);
+        json res = waitForCompileResult(1200, isLib, mark);
         res["count"] = 1;
         res["before"] = cur;
         res["after"] = updated;
@@ -632,13 +641,14 @@ void UPVst3Plugin::setupControlServer() {
         opts.stampLibrary = true;
         opts.writer = UnsavedEdits::Mcp;
         int waitMs = std::clamp(body.value("waitMs", 800), 0, 2000);
+        const uint64_t mark = requestMark();
         std::string synErr = savePatchCode(body.value("code", ""), opts);
         std::string cur = currentSourceCode();
         if (!refused(synErr)) notifyObserver([&](IPluginViewObserver* o) { o->onCodeChanged(cur, false, true); });
         if (!synErr.empty()) {
             return {{"ok", false}, {"status", synErr}, {"isError", true}, {"libraryError", lastLibraryError()}};
         }
-        return waitForCompileResult(waitMs, false);
+        return waitForCompileResult(waitMs, false, mark);
     };
 
     t.editPatch = [this](const json& body) -> json {
@@ -655,13 +665,14 @@ void UPVst3Plugin::setupControlServer() {
         opts.writer = UnsavedEdits::Mcp;
         opts.editOf = cur;
         cur.replace(pos, oldText.size(), newText);
+        const uint64_t mark = requestMark();
         std::string synErr = savePatchCode(cur, opts);
         std::string updated = currentSourceCode();
         if (!refused(synErr)) notifyObserver([&](IPluginViewObserver* o) { o->onCodeChanged(updated, false, true); });
         if (!synErr.empty()) {
             return {{"ok", false}, {"status", synErr}, {"isError", true}};
         }
-        return waitForCompileResult(waitMs, false);
+        return waitForCompileResult(waitMs, false, mark);
     };
 
     t.setLibrary = [this, unread](const json& body) -> json {
@@ -671,12 +682,13 @@ void UPVst3Plugin::setupControlServer() {
         }
         std::string code = body.value("code", "");
         int waitMs = std::clamp(body.value("waitMs", 800), 0, 2000);
+        const uint64_t mark = requestMark();
         std::string synErr = saveLibraryCode(code, false, UnsavedEdits::Mcp);
         if (!refused(synErr)) notifyObserver([&](IPluginViewObserver* o) { o->onLibraryCodeChanged(currentLibraryCode(), false); });
         if (!synErr.empty()) {
             return {{"ok", false}, {"status", synErr}, {"isError", true}, {"libraryError", synErr}};
         }
-        return waitForCompileResult(waitMs, true);
+        return waitForCompileResult(waitMs, true, mark);
     };
 
     t.setParam = [this](const json& body) -> json {
@@ -698,14 +710,16 @@ void UPVst3Plugin::setupControlServer() {
     t.loadExample = [this](const json& body) -> json {
         std::string name = body.value("name", "");
         std::string libId = body.value("library", "");
+        const uint64_t mark = requestMark();
         if (!loadExamplePatch(name, libId, true)) return {{"ok", false}, {"error", "example not found: " + name}};
-        return waitForCompileResult(800, false);
+        return waitForCompileResult(800, false, mark);
     };
 
     t.linkPatch = [this](const json& body) -> json {
         std::string name = body.value("name", "");
+        const uint64_t mark = requestMark();
         if (!linkPatchFile(name, true)) return {{"ok", false}, {"error", "patch not found: " + name}};
-        return waitForCompileResult(800, false);
+        return waitForCompileResult(800, false, mark);
     };
 
     t.getProbes = [this]() -> json {
@@ -740,8 +754,18 @@ void UPVst3Plugin::setupControlServer() {
 
 // On an agent's thread, after its save. The main thread's timer takes the results from the engine: they
 // change the host's parameters, which only that thread may do.
-json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary) {
-    const uint64_t asked = engine_ ? JSEngineRequestedCompile(engine_) : 0;
+// `before` is requestMark() from before the save: the save's own request is the newest this thread made
+// after it (saves ask the engine on the caller's thread, under stateMu_), so another thread's save in
+// between can't hand this caller its result. A save that asked for nothing waits for the newest request.
+uint64_t UPVst3Plugin::requestMark() const {
+    return engine_ ? JSEngineLastRequestFromThisThread(engine_) : 0;
+}
+
+json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary, uint64_t before) {
+    const uint64_t mine = engine_ ? JSEngineLastRequestFromThisThread(engine_) : 0;
+    const bool own = mine > before;
+    const uint64_t asked = own ? mine : (engine_ ? JSEngineRequestedCompile(engine_) : 0);
+    // Done once the main thread has taken that compile's parameters too (pollEngineMaintenance).
     const auto done = [&] { return compileNoted_.load(std::memory_order_acquire) >= asked; };
     const int capped = std::clamp(waitMs, 0, 2000);
     for (int waited = 0; waited < capped && !done() && !closing_.load() && secondsSinceLastRender() < 0.5; waited += 20) {
@@ -762,17 +786,38 @@ json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary) {
         };
     }
     bool isErr = lastIsError();
+    std::string status = lastStatus();
     std::string libErr = lastLibraryError();
+    bool replaced = false;
+    if (own) {
+        // Its own compile's result: the live status may since carry a later block's news (a media
+        // callback's error, say), which isn't this save's.
+        char st[JSE_STATUS_CAP]{}, lib[JSE_STATUS_CAP]{};
+        bool e = false;
+        const int r = JSEngineCopyCompileResult(engine_, mine, st, sizeof st, &e, lib, sizeof lib);
+        if (r == JSE_COMPILE_DONE || r == JSE_COMPILE_REPLACED) {
+            status = st;
+            isErr = e;
+            libErr = lib;
+            replaced = (r == JSE_COMPILE_REPLACED);
+        }
+    }
     bool ok = forLibrary ? libErr.empty() : !isErr;
-    return {
+    json res = {
         {"ok", ok},
         {"engineAlive", secondsSinceLastRender() < 0.5},
-        {"status", lastStatus()},
+        {"status", status},
         {"isError", isErr},
         {"libraryError", libErr},
         {"params", paramDeclsArray()},
         {"logs", recentLogs()}
     };
+    if (replaced) {
+        res["superseded"] = true;
+        res["note"] = "A newer save replaced this one before the audio engine compiled it, so this code never ran. "
+                      "The status is the newer save's.";
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,6 +1205,7 @@ tresult PLUGIN_API UPVst3Plugin::setState(IBStream* state) {
     if (!j.is_object()) return kResultFalse;
     // Everything is read before anything changes: a damaged field is left out, and doesn't stop the rest.
     std::string src = stringIn(j, "dspSource");
+    bool fromFile = false;  // src was read from the linked file
     const std::string patchFile = stringIn(j, "patchFile"), declsStr = stringIn(j, "paramDecls", "[]"), chat = stringIn(j, "claudeChat");
     JSEParamDecl restoredDecls[JSE_MAX_PARAMS]{};
     const bool parsedDecls = parseParamDeclsJson(declsStr, restoredDecls);
@@ -1189,6 +1235,7 @@ tresult PLUGIN_API UPVst3Plugin::setState(IBStream* state) {
             std::string diskSrc;
             if (!patchFile.empty() && files_->readPatch(patchFile, diskSrc)) {
                 src = diskSrc;
+                fromFile = true;  // an empty file is the patch too
                 files_->setLinkedPatch(patchFile, diskSrc);
             } else if (!patchFile.empty() && !files_->patchIsMissing(patchFile)) {
                 files_->setLinkedPatch(patchFile, std::nullopt);  // can't be read now: the project's copy plays until a poll reads it
@@ -1229,7 +1276,8 @@ tresult PLUGIN_API UPVst3Plugin::setState(IBStream* state) {
             chatStateJSON_ = chat;  // after that: the turn it ended could have put its own here
         }
 
-        if (!src.empty()) {
+        const bool haveSource = fromFile || !src.empty();  // a project's empty dspSource is no patch
+        if (haveSource) {
             std::lock_guard<std::mutex> lk(stateMu_);
             setSourceLocked(src);
             restored_ = true;
@@ -1243,7 +1291,7 @@ tresult PLUGIN_API UPVst3Plugin::setState(IBStream* state) {
         std::string libCode = currentLibraryCode();
         const json chatState = ai_ ? ai_->stateForPage() : json(), chatHistory = ai_ ? ai_->historyForPage() : json();
         notifyObserver([&](IPluginViewObserver* o) {
-            if (!src.empty()) o->onCodeChanged(src, true, false);
+            if (haveSource) o->onCodeChanged(src, true, false);
             o->onLibraryCodeChanged(libCode, false);
             o->onLibraryFilesChanged();
             o->onPatchFilesChanged();
@@ -1365,6 +1413,7 @@ std::string UPVst3Plugin::savePatchCode(const std::string& rawCode, const SavePa
             return kTypedMeanwhile;
         }
         written = linked.empty() || files_->writePatch(linked, code);
+        if (written && opts.linkAs && files_) files_->setLinkedPatch(*opts.linkAs, code);
         if (written) {
             setSourceLocked(code);
             if (!synErr.empty()) {
@@ -1434,6 +1483,10 @@ std::string UPVst3Plugin::saveLibraryCode(const std::string& code, bool reload, 
 
 void UPVst3Plugin::switchToSourceCode(const std::string& code) {
     std::lock_guard<std::mutex> lk(stateMu_);
+    switchToSourceLocked(code);
+}
+
+void UPVst3Plugin::switchToSourceLocked(const std::string& code) {
     setSourceLocked(code);
     if (engine_) {
         JSEngineRequestReset(engine_);
@@ -1494,8 +1547,11 @@ bool UPVst3Plugin::linkPatchFile(const std::string& name, bool notifyView) {
     std::string code;
     if (!files_->readPatch(name, code)) return false;
     adoptLibraryStampIn(code, notifyView);
-    files_->setLinkedPatch(name, code);
-    switchToSourceCode(code);
+    {   // together: a save in between would write the patch loaded before into this file
+        std::lock_guard<std::mutex> lk(stateMu_);
+        files_->setLinkedPatch(name, code);
+        switchToSourceLocked(code);
+    }
     if (notifyView) {
         notifyObserver([&](IPluginViewObserver* o) {
             o->onCodeChanged(code, true, false);
@@ -1515,8 +1571,11 @@ bool UPVst3Plugin::loadExamplePatch(const std::string& name, const std::string& 
         applyLibrarySwitch(switchTo, notifyView);
     }
     code = FileSyncWin::sourceWithStampLine(code, files_->libraryStampLine());
-    files_->setLinkedPatch("");
-    switchToSourceCode(code);
+    {   // together: a save in between would write the example into the file linked before
+        std::lock_guard<std::mutex> lk(stateMu_);
+        files_->setLinkedPatch("");
+        switchToSourceLocked(code);
+    }
     if (notifyView) {
         notifyObserver([&](IPluginViewObserver* o) {
             o->onCodeChanged(code, false, true);
@@ -1645,6 +1704,7 @@ void UPVst3Plugin::invalidateAndRedeliverMedia(const std::string& name) {
     const bool canRead = files_ && files_->available() && engine_;
     std::lock_guard<std::mutex> lk(mediaMu_);
     mediaCache_.erase(name);
+    mediaGen_[name]++;
     const bool wasReq = std::find(mediaRequested_.begin(), mediaRequested_.end(), name) != mediaRequested_.end();
     if (wasReq && canRead) queueMediaDecodeLocked(name, true);
 }
@@ -1675,6 +1735,7 @@ void UPVst3Plugin::mediaWorkerLoop() {
         const std::string name = std::move(mediaJobs_.front());
         mediaJobs_.pop_front();
         mediaDecoding_ = name;
+        const uint64_t gen = mediaGen_[name];
         lk.unlock();
         MediaBuffer mb;
         std::string err;
@@ -1684,23 +1745,24 @@ void UPVst3Plugin::mediaWorkerLoop() {
         } catch (...) {
             err = "there is not enough memory for this file";
         }
-        // The file changed meanwhile: it waits to be read again, and this is what it was.
-        const auto superseded = [&] { return std::find(mediaJobs_.begin(), mediaJobs_.end(), name) != mediaJobs_.end(); };
         lk.lock();
-        const bool old = superseded();
-        if (!old) {
-            lk.unlock();
+        // The file changed meanwhile: it waits to be read again, and this is what it was.
+        const bool again = std::find(mediaJobs_.begin(), mediaJobs_.end(), name) != mediaJobs_.end();
+        // Or an import put other audio under this name, or the file changed and nobody asked for it since:
+        // this is older than the audio under that name now, and isn't published. Under mediaMu_, as an import's.
+        const bool current = !again && mediaGen_[name] == gen;
+        if (current) {
             std::vector<const float*> ptrs;
             for (const auto& ch : mb.channels) ptrs.push_back(ch.data());
             if (ok) JSEngineDeliverMedia(engine_, name.c_str(), (uint32_t)mb.channels.size(), mb.frames, mb.sampleRate, ptrs.data(), nullptr);
             else JSEngineDeliverMedia(engine_, name.c_str(), 0, 0, 0, nullptr, err.c_str());
-            lk.lock();
-            if (ok && !superseded()) mediaCache_[name] = std::move(mb);
+            if (ok) mediaCache_[name] = std::move(mb);
         }
         mediaDecoding_.clear();
-        if (old) continue;
+        if (again) continue;
         lk.unlock();
-        notifyObserver([&](IPluginViewObserver* o) { o->onMediaDecoded(name, ok ? "" : err); });
+        // Not current: the page asks again, and gets what is there now.
+        notifyObserver([&](IPluginViewObserver* o) { o->onMediaDecoded(name, ok || !current ? "" : err); });
         lk.lock();
     }
 }
@@ -1867,10 +1929,11 @@ bool UPVst3Plugin::writeMediaFromBase64(const std::string& name, const std::vect
 
 void UPVst3Plugin::cacheAndDeliverMedia(const std::string& name, const MediaBuffer& mb) {
     if (name.empty() || mb.channels.empty() || mb.frames == 0) return;
-    {
-        std::lock_guard<std::mutex> lk(mediaMu_);
-        mediaCache_[name] = mb;
-    }
+    // A decode of the file under this name that is under way is older than this, and must not follow it
+    // into the cache or the engine: the generation tells it, and the lock orders the two deliveries.
+    std::lock_guard<std::mutex> lk(mediaMu_);
+    mediaCache_[name] = mb;
+    mediaGen_[name]++;
     if (engine_) {
         std::vector<const float*> ptrs;
         ptrs.reserve(mb.channels.size());

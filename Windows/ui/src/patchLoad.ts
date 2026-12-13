@@ -16,7 +16,7 @@ export function loadReplacesOwnPatch(load: PatchLoad): boolean {
   return loadedPatchIsTheUsers();
 }
 
-/** Resolves to false when the user's patch couldn't be kept in a file: then it is still the one loaded. */
+/** Resolves to false when the user's patch couldn't be kept in a file, or the file to load couldn't be opened: either way it is still the one loaded. */
 export function loadPatch(load: PatchLoad): Promise<boolean> {
   // From a linked patch, always let native look: the last save may not have reached the file. It
   // makes no copy when the file already holds the patch.

@@ -456,8 +456,13 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
     #[test]
     fn value_set_during_a_compile() {
         unsafe {
-            // Each save compiles for a second and says when it has begun; the host sets slot 0 to 5000 then.
-            let busy = "media('begun'); const t = Date.now(); while (Date.now() - t < 1000); function process(i, o) {}";
+            // A two-way handshake, bounded on both sides: the compile says it has begun (a media request)
+            // and holds until the host has set slot 0 to 5000 and said so (probe slot 0, which nothing
+            // else here uses); only then does it finish and its declarations go live. (4 s: under the
+            // compile's 5 s limit, so a host that never answers fails with that message.)
+            let busy = "media('begun'); const said = new Int32Array(__probes.buffer), t = Date.now();
+                        while (Atomics.load(said, 0) === 0) if (Date.now() - t > 4000) throw new Error('the host never wrote');
+                        function process(i, o) {}";
             let first = "param('Cutoff', { min: 20, max: 8000, default: 600 }); function process(i, o) {}";
             for (decl, want) in [
                 // Meant for the param that was there, so it isn't the new one's value.
@@ -473,16 +478,29 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
                 JSEngineCopyParamDecls(e, decls.as_mut_ptr(), &mut changed);
                 save(e, &format!("{} {}", decl, busy));
                 let shared = e as usize;
+                let rendered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let done = rendered.clone();
+                // true once it has written and said so; false if the compile never said it had begun.
                 let host = std::thread::spawn(move || {
                     let e = shared as *mut runtime::JSEngine;
                     let mut asked = [[0i8; types::JSE_MEDIA_NAME_MAX]; 1];
+                    let begun = std::time::Instant::now();
                     while JSEngineCopyMediaRequests(e, asked.as_mut_ptr(), 1) == 0 {
+                        if done.load(std::sync::atomic::Ordering::Acquire) || begun.elapsed().as_secs() >= 10 {
+                            return false;
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     JSEngineSetParamValue(e, 0, 5000.0);
+                    let store = (*e).probe_store.lock().unwrap().clone().unwrap();
+                    let said = store.data().unwrap().as_ptr() as *const std::sync::atomic::AtomicI32;
+                    (*said).store(1, std::sync::atomic::Ordering::SeqCst);
+                    true
                 });
                 render(e);
-                host.join().unwrap();
+                rendered.store(true, std::sync::atomic::Ordering::Release);
+                let wrote = host.join().unwrap();
+                assert!(wrote, "the compile never began: {}", error(e));
                 assert_eq!(error(e), "");
                 assert_eq!(JSEngineGetParamValue(e, 0), want, "{}", decl);
                 changed = false;
@@ -491,6 +509,19 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
                 JSEngineDestroy(e);
             }
         }
+    }
+
+    /// What JSEngineCopyCompileResult says about `request`: outcome, status text, isError.
+    unsafe fn result(e: *mut runtime::JSEngine, request: u64) -> (i32, String, bool) {
+        let (mut status, mut is_err) = ([0i8; 1024], true);
+        let outcome = JSEngineCopyCompileResult(e, request, status.as_mut_ptr(), status.len(), &mut is_err, std::ptr::null_mut(), 0);
+        (outcome, std::ffi::CStr::from_ptr(status.as_ptr()).to_string_lossy().into_owned(), is_err)
+    }
+
+    unsafe fn library_error_of(e: *mut runtime::JSEngine, request: u64) -> String {
+        let mut lib = [0i8; 1024];
+        JSEngineCopyCompileResult(e, request, std::ptr::null_mut(), 0, std::ptr::null_mut(), lib.as_mut_ptr(), lib.len());
+        std::ffi::CStr::from_ptr(lib.as_ptr()).to_string_lossy().into_owned()
     }
 
     #[test]
@@ -527,16 +558,37 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
             done(9);
             assert!(error(e).contains("audio engine error"), "{}", error(e));
             *channels = 0;
-            // Two at once: the first gives way to the second, and both are done.
+            // Two at once: the first gives way to the second, and both are done. Only the second ran.
             save(e, "throw new Error('old');");
+            let replaced = JSEngineLastRequestFromThisThread(e);
             save(e, "function process(i, o) { o[0] = 0.6; }");
+            let ran = JSEngineLastRequestFromThisThread(e);
+            assert_eq!((replaced, ran), (10, 11));
+            assert_eq!(result(e, replaced).0, JSE_COMPILE_PENDING);
             assert_eq!((JSEngineRequestedCompile(e), JSEngineCompletedCompile(e)), (11, 9));
             assert_eq!(render(e), Some(0.6));
             assert_eq!(JSEngineCompletedCompile(e), 11);
             assert_eq!(error(e), "");
+            let (outcome, text, is_err) = result(e, replaced);
+            assert_eq!(outcome, JSE_COMPILE_REPLACED, "{}", text);
+            assert!(!is_err && !text.contains("old"), "{}", text);
+            let (outcome, text, is_err) = result(e, ran);
+            assert_eq!(outcome, JSE_COMPILE_DONE);
+            assert!(!is_err && text.starts_with("compiled OK"), "{}", text);
+            // The ones before: each ran in a block of its own, and says what it came to.
+            assert_eq!(result(e, 5).0, JSE_COMPILE_DONE);
+            assert!(result(e, 5).1.contains("Error: no") && result(e, 5).2, "{:?}", result(e, 5));
+            // The eight newest blocks that took requests are kept: 3 to 9 one by one, then 10 and 11 in one.
+            assert_eq!(result(e, 2).0, JSE_COMPILE_FORGOTTEN);
+            assert_eq!(result(e, 3).0, JSE_COMPILE_DONE);
+            // The refused library: its error, next to the patch's status then.
+            assert_eq!(result(e, 4).0, JSE_COMPILE_DONE);
+            assert!(!result(e, 4).2, "{:?}", result(e, 4));
+            assert!(library_error_of(e, 4).contains("previous library is still running"));
+            assert_eq!(result(e, 12).0, JSE_COMPILE_PENDING);
             // A block that can't get at the save leaves its number for the next one.
             save(e, "function process(i, o) { o[0] = 0.9; }");
-            let held = (*e).pending_source.lock().unwrap();
+            let held = (*e).pending.lock().unwrap();
             assert_eq!(render(e), Some(0.6));
             assert_eq!(JSEngineCompletedCompile(e), 11);
             drop(held);
@@ -825,6 +877,170 @@ function process(inputs, outputs) { outputs[0] = outputs[1] = out.value; }
             let (name, samples) = (CString::new("a.wav").unwrap(), [0.5f32; 3]);
             JSEngineDeliverMedia(e, name.as_ptr(), 1, 3, 48000.0, [samples.as_ptr()].as_ptr(), std::ptr::null());
             assert_eq!(render(e), Some(3.0));
+            JSEngineDestroy(e);
+        }
+    }
+
+    #[test]
+    fn a_media_callback_error_isnt_the_saves_result() {
+        unsafe {
+            let e = engine("media('a.wav').onLoad(() => { throw new Error('old callback'); }); function process(i, o) {}");
+            assert!(render(e).is_some(), "{}", error(e));
+            let (name, samples) = (CString::new("a.wav").unwrap(), [0.5f32; 3]);
+            JSEngineDeliverMedia(e, name.as_ptr(), 1, 3, 48000.0, [samples.as_ptr()].as_ptr(), std::ptr::null());
+            save(e, "function process(i, o) { o[0] = 0.3; }"); // in the same block as the delivery
+            let asked = JSEngineLastRequestFromThisThread(e);
+            assert_eq!(render(e), Some(0.3));
+            assert!(error(e).contains("old callback"), "the live status: {}", error(e));
+            let (outcome, text, is_err) = result(e, asked);
+            assert_eq!(outcome, JSE_COMPILE_DONE);
+            assert!(!is_err && text.starts_with("compiled OK"), "{}", text);
+            JSEngineDestroy(e);
+        }
+    }
+
+    #[test]
+    fn the_number_taken_is_the_source_compiled() {
+        unsafe {
+            let e = engine("function process(i, o) { o[0] = 0; }");
+            render(e);
+            let shared = e as usize;
+            let host = std::thread::spawn(move || {
+                let e = shared as *mut runtime::JSEngine;
+                for k in 1..=300 {
+                    save(e, &format!("function process(i, o) {{ o[0] = {}; }}", k));
+                    std::thread::yield_now();
+                }
+            });
+            // Whatever the timing: a block that played save k has answered it.
+            let mut seen = 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !host.is_finished() || seen < 300 {
+                assert!(std::time::Instant::now() < deadline, "save 300 never played (last {})", seen);
+                let k = render(e).unwrap() as u64;
+                if k > 0 {
+                    let n = k + 1; // the engine's own save was 1
+                    assert!(JSEngineCompletedCompile(e) >= n, "plays {} but done {}", n, JSEngineCompletedCompile(e));
+                    let (outcome, text, _) = result(e, n);
+                    // The block that played it is the newest that took a request: never forgotten yet.
+                    assert!(outcome == JSE_COMPILE_DONE, "{}: {} {}", n, outcome, text);
+                }
+                seen = k;
+            }
+            host.join().unwrap();
+            JSEngineDestroy(e);
+        }
+    }
+
+    #[test]
+    fn midi_that_finds_the_block_full_stays_queued() {
+        unsafe {
+            let e = engine("let n = 0; function onMidi(m) { n++; } function process(i, o) { o[0] = n; }");
+            let note = [0x90u8, 60, 100].as_ptr();
+            while JSEngineMIDIRoom(e) > 0 {
+                JSEnginePushMIDI(e, 0, note, 3);
+            }
+            for _ in 0..3 {
+                assert!(JSEngineTryQueueMIDI(e, note, 3));
+            }
+            JSEngineDrainQueuedMIDI(e); // no room: they wait for the next block
+            assert_eq!(render(e), Some(types::JSE_MIDI_MAX_EVENTS as f32));
+            JSEngineClearMIDI(e);
+            JSEngineDrainQueuedMIDI(e);
+            assert_eq!(JSEngineMIDIRoom(e) as usize, types::JSE_MIDI_MAX_EVENTS - 3);
+            JSEngineDestroy(e);
+        }
+    }
+
+    #[test]
+    fn a_write_from_a_channel_getter_counts_toward_the_limit() {
+        unsafe {
+            let e = engine(
+                "const a = [new Float32Array(1)]; let inner = false;
+                 const sneaky = [0]; Object.defineProperty(sneaky, 0, { get() { if (!inner) { inner = true; media.write('in', a); } return a[0]; } });
+                 function processBlock(i, o) {
+                   for (let k = 0; k < 15; k++) media.write('x', a);
+                   let refused = 0; try { media.write('out', sneaky); } catch (e) { refused = 1; }
+                   o[0].fill(refused);
+                 }",
+            );
+            assert_eq!(render(e), Some(1.0), "{}", error(e));
+            let mut w = JSEngineTakeMediaWrites(e);
+            let mut n = 0;
+            while !w.is_null() {
+                let next = (*w).next;
+                JSEngineFreeMediaWrite(w);
+                w = next;
+                n += 1;
+            }
+            assert_eq!(n, types::JSE_MEDIA_MAX_PENDING_WRITES);
+            JSEngineDestroy(e);
+        }
+    }
+
+    #[test]
+    fn a_media_request_past_the_limit_says_so_and_asks_again() {
+        unsafe {
+            let patch = "for (let i = 0; i < 1025; i++) media(i + '.wav');
+                         function process(i, o) { o[0] = media('1024.wav').error ? 1 : 0; }";
+            let e = engine(patch);
+            assert_eq!(render(e), Some(1.0), "{}", error(e));
+            let mut names = [[0i8; types::JSE_MEDIA_NAME_MAX]; 64];
+            let mut total = 0;
+            loop {
+                let n = JSEngineCopyMediaRequests(e, names.as_mut_ptr(), 64) as usize;
+                if n == 0 { break; }
+                total += n;
+            }
+            assert_eq!(total, 1024);
+            save(e, patch); // the next compile asks for the one that didn't fit, and only that one
+            assert_eq!(render(e), Some(0.0), "{}", error(e));
+            assert_eq!(JSEngineCopyMediaRequests(e, names.as_mut_ptr(), 64), 1);
+            assert_eq!(types::cstr_buf_to_str(&names[0]), "1024.wav");
+            JSEngineDestroy(e);
+        }
+    }
+
+    unsafe fn library_error(e: *mut runtime::JSEngine) -> String {
+        let (mut status, mut lib) = ([0i8; 1024], [0i8; 1024]);
+        let mut is_err = false;
+        JSEngineRepublishStatus(e);
+        let null = std::ptr::null_mut();
+        JSEngineCopyStatus(e, status.as_mut_ptr(), status.len(), &mut is_err, lib.as_mut_ptr(), lib.len(), null, 0);
+        std::ffi::CStr::from_ptr(lib.as_ptr()).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn the_running_library_again_clears_a_refused_ones_error() {
+        unsafe {
+            for (a, own) in [("const one = 1;", ""), ("throw new Error('its own');", "its own")] {
+                let e = engine("function process(i, o) { o[0] = 0.3; }");
+                set_library(e, a);
+                render(e);
+                assert!(library_error(e).contains(own), "{}", library_error(e));
+                set_library(e, "const = ;");
+                render(e);
+                assert!(library_error(e).contains("previous library is still running"), "{}", library_error(e));
+                set_library(e, a);
+                assert_eq!(render(e), Some(0.3));
+                let text = library_error(e);
+                if own.is_empty() { assert_eq!(text, ""); } else { assert!(text.contains(own) && !text.contains("previous library"), "{}", text); }
+                JSEngineDestroy(e);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frozen_scopes_list_doesnt_stop_the_rollback() {
+        unsafe {
+            let e = engine("const p = param('P', { max: 100 }); function process(i, o) { o[0] = p.value < 50 ? 1 : 2; }");
+            set_library(e, "function scopes() { return Object.freeze([]); }");
+            assert_eq!(render(e), Some(1.0), "{}", error(e));
+            save(e, "function processBlock(i, o) {} function init() { throw new Error('no'); }");
+            render(e);
+            assert!(error(e).contains("previous version still running"), "{}", error(e));
+            JSEngineSetParamValue(e, 0, 100.0);
+            assert_eq!(render(e), Some(1.0), "smoothed as before the failed save");
             JSEngineDestroy(e);
         }
     }

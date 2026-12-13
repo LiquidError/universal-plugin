@@ -62,6 +62,9 @@ struct SavePatchOptions {
     bool resetState = false;
     bool resetParams = false;
     bool writeIfLinked = true;
+    // Save As: link this file (just written with this code) in the same step as the code goes in, so no
+    // other save lands between the two. Implies not writing it again.
+    std::optional<std::string> linkAs;
     bool stampLibrary = false;
     // An agent: nothing is saved if the user has typed something it hasn't read.
     std::optional<UnsavedEdits::Reader> writer;
@@ -218,13 +221,15 @@ private:
     void mediaWorkerLoop();
     void processIncomingEvents(Steinberg::Vst::ProcessData& data, uint32_t scaleSlot);
     void processAudioChunks(Steinberg::Vst::ProcessData& data, uint32_t totalFrames);
-    nlohmann::json waitForCompileResult(int waitMs, bool forLibrary);  // of the newest request; not on the main thread
+    uint64_t requestMark() const;  // before a save: see waitForCompileResult
+    nlohmann::json waitForCompileResult(int waitMs, bool forLibrary, uint64_t before);  // of that save's request; not on the main thread
     nlohmann::json sendMidiFromAgent(const nlohmann::json& body);
     void startMaintenanceTimer();
     void stopMaintenanceTimer();
     static void onMaintenanceTimer(uintptr_t id);
     void notifyObserver(const std::function<void(IPluginViewObserver*)>& fn);
     void setSourceLocked(const std::string& code);  // with stateMu_ held
+    void switchToSourceLocked(const std::string& code);  // with stateMu_ held
     void noteRead(UnsavedEdits::Reader who, bool library, const std::string& code);
     bool hasUnreadEdits(UnsavedEdits::Reader who, bool library) const;
 
@@ -272,6 +277,9 @@ private:
 
     std::mutex mediaMu_;
     std::unordered_map<std::string, MediaBuffer> mediaCache_;
+    // Per name, +1 when its audio is replaced (an import) or dropped (the file changed): a decode begun
+    // before that is not published.
+    std::unordered_map<std::string, uint64_t> mediaGen_;
     std::vector<std::string> mediaRequested_;
     // Samples are decoded on a thread of their own: a long one takes seconds, and the DAW's window would stop.
     std::thread mediaWorker_;

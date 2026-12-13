@@ -36,6 +36,8 @@ pub extern "C" fn JSEngineCreate() -> *mut JSEngine {
         runtime_source: None,
         library_source: None,
         library_name: None,
+        library_own_error: String::new(),
+        library_refused: false,
         media_files_json: None,
         sample_rate: 0.0,
         max_frames: 0,
@@ -50,17 +52,18 @@ pub extern "C" fn JSEngineCreate() -> *mut JSEngine {
         staging_values: [0.0; JSE_MAX_PARAMS],
         prev_names: std::array::from_fn(|_| String::new()),
         prev_values: [0.0; JSE_MAX_PARAMS],
-        pending_source: Mutex::new(None),
-        pending_library: Mutex::new(None),
+        pending: Mutex::new(PendingRequests::default()),
         media_deliveries: Mutex::new(Vec::new()),
         pending_media_files: Mutex::new(None),
         media_writes: AtomicPtr::new(ptr::null_mut()),
         pending_media_writes_count: AtomicUsize::new(0),
-        pending_reset: AtomicBool::new(false),
         pending_host_reset: AtomicBool::new(false),
         requested_compile: AtomicU64::new(0),
+        serial: NEXT_ENGINE_SERIAL.fetch_add(1, Ordering::Relaxed),
         taken_compile: 0,
         completed_compile: AtomicU64::new(0),
+        block_taken: TakenRequests::default(),
+        result_due: false,
         midi_producer_lock: Mutex::new(()),
         midi_queue: [[0; 4]; JSE_MIDI_QUEUE],
         midi_queue_head: AtomicU32::new(0),
@@ -115,10 +118,75 @@ pub unsafe extern "C" fn JSEngineSetLibrarySource(
     let name = cptr_to_string(utf8Name)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "library.js".to_string());
-    if let Ok(mut g) = (*e).pending_library.lock() {
-        *g = Some(PendingLibrary { source, name });
+    let eng = &*e;
+    let mut g = eng.pending.lock().unwrap_or_else(|p| p.into_inner());
+    let request = number_request(eng);
+    g.library = Some(PendingLibrary { source, name, request });
+}
+
+// Engine serials start at 1: 0 in LAST_REQUEST means "none".
+static NEXT_ENGINE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    // (engine serial, number): the newest request this thread made.
+    static LAST_REQUEST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Under `pending`, with the request in place (nothing reads it before the lock is let go).
+fn number_request(e: &JSEngine) -> u64 {
+    let n = e.requested_compile.fetch_add(1, Ordering::AcqRel) + 1;
+    LAST_REQUEST.with(|c| c.set((e.serial, n)));
+    n
+}
+
+/// Windows/include/JSEngineWin.h: the number of this thread's newest request to this engine.
+#[no_mangle]
+pub unsafe extern "C" fn JSEngineLastRequestFromThisThread(e: *mut JSEngine) -> u64 {
+    let (engine, n) = LAST_REQUEST.with(|c| c.get());
+    if e.is_null() || engine != (*e).serial { 0 } else { n }
+}
+
+pub const JSE_COMPILE_PENDING: i32 = 0;
+pub const JSE_COMPILE_DONE: i32 = 1;
+pub const JSE_COMPILE_REPLACED: i32 = 2;
+pub const JSE_COMPILE_FORGOTTEN: i32 = 3;
+
+/// Windows/include/JSEngineWin.h: what request `request` came to.
+#[no_mangle]
+pub unsafe extern "C" fn JSEngineCopyCompileResult(
+    e: *mut JSEngine,
+    request: u64,
+    status: *mut c_char,
+    statusCap: usize,
+    isError: *mut bool,
+    library: *mut c_char,
+    libraryCap: usize,
+) -> i32 {
+    write_cstr_ptr(status, statusCap, "");
+    write_cstr_ptr(library, libraryCap, "");
+    if !isError.is_null() {
+        *isError = false;
     }
-    (*e).requested_compile.fetch_add(1, Ordering::Release);
+    if e.is_null() || request == 0 {
+        return JSE_COMPILE_PENDING;
+    }
+    let st = (*e).status.lock().unwrap_or_else(|p| p.into_inner());
+    if request > st.results_last {
+        return JSE_COMPILE_PENDING;
+    }
+    for r in st.results.iter() {
+        let t = &r.taken;
+        if t.first <= request && request <= t.last {
+            write_cstr_ptr(status, statusCap, &r.status);
+            write_cstr_ptr(library, libraryCap, &r.library);
+            if !isError.is_null() {
+                *isError = r.is_error;
+            }
+            let ran = request == t.source || request == t.library || request == t.reset;
+            return if ran { JSE_COMPILE_DONE } else { JSE_COMPILE_REPLACED };
+        }
+    }
+    JSE_COMPILE_FORGOTTEN
 }
 
 #[no_mangle]
@@ -138,13 +206,10 @@ pub unsafe extern "C" fn JSEngineSetPendingSourceWithDecls(
         ptr::copy_nonoverlapping(decls, arr.as_mut_ptr(), JSE_MAX_PARAMS);
         Some(arr)
     };
-    if let Ok(mut g) = (*e).pending_source.lock() {
-        *g = Some(PendingSource {
-            source,
-            decls: decls_arr,
-        });
-    }
-    (*e).requested_compile.fetch_add(1, Ordering::Release);
+    let eng = &*e;
+    let mut g = eng.pending.lock().unwrap_or_else(|p| p.into_inner());
+    let request = number_request(eng);
+    g.source = Some(PendingSource { source, decls: decls_arr, request });
 }
 
 #[no_mangle]
@@ -357,8 +422,9 @@ pub unsafe extern "C" fn JSEngineCopyParamDecls(
 #[no_mangle]
 pub unsafe extern "C" fn JSEngineRequestReset(e: *mut JSEngine) {
     if !e.is_null() {
-        (*e).pending_reset.store(true, Ordering::Release);
-        (*e).requested_compile.fetch_add(1, Ordering::Release);
+        let eng = &*e;
+        let mut g = eng.pending.lock().unwrap_or_else(|p| p.into_inner());
+        g.reset = number_request(eng);
     }
 }
 
@@ -529,7 +595,8 @@ pub unsafe extern "C" fn JSEngineDrainQueuedMIDI(e: *mut JSEngine) {
     let eng = &mut *e;
     let mut tail = eng.midi_queue_tail.load(Ordering::Relaxed);
     let head = eng.midi_queue_head.load(Ordering::Acquire);
-    while tail != head {
+    // What doesn't fit in this block stays queued for the next one.
+    while tail != head && JSEngineMIDIRoom(e) > 0 {
         let slot = (tail as usize) % JSE_MIDI_QUEUE;
         let len = eng.midi_queue[slot][0] as u32;
         let bytes = [

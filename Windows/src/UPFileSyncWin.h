@@ -77,6 +77,16 @@ public:
     // `known` is the text the caller already read and applies, so an edit made since then is reported.
     // Without one (the file couldn't be read) the first poll that can read the file reports it.
     void setLinkedPatch(const std::string& name, const std::optional<std::string>& known);
+    // The link and the text it was last read or written with (none: not read yet), to put back as it was
+    // with setLinkedPatch(name, known): an edit made in between is then still reported.
+    struct LinkedPatchState {
+        std::string name;
+        std::optional<std::string> known;
+    };
+    LinkedPatchState linkedPatchState() const;
+    // Whether `text` is the linked file's as last read or written: false once another file is linked, or
+    // the file was saved since, so a change reported before that is not applied over it.
+    bool linkedTextIs(const std::string& text) const;
 
     // Patches & examples
     std::vector<std::string> patchNames() const;
@@ -124,7 +134,9 @@ public:
     // Callbacks (invoked outside mu_ lock during pollChanges)
     std::function<void(const std::string& source)> onLibraryChanged;
     std::function<void()> onLibraryListChanged;
-    std::function<void(const std::string& source, bool removed)> onLinkedPatchChanged;
+    // `removed`: the file is gone, and was unlinked by the poll that saw it; `text` is then the file's name.
+    // Else `text` is the file's new content.
+    std::function<void(const std::string& text, bool removed)> onLinkedPatchChanged;
     std::function<void()> onPatchListChanged;
     std::function<void(const std::vector<std::string>& names, const std::vector<std::string>& changed)> onMediaChanged;
 

@@ -165,6 +165,7 @@ private:
         std::condition_variable cv;
         bool done = false;
         nlohmann::json result;
+        bool started = false;  // with AgentHub::mu: native began the patch replacement it asked for
     };
     struct AgentHub {
         std::mutex mu;

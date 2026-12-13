@@ -23,7 +23,7 @@ export function CodeWorkbench({ state }: CodeWorkbenchProps) {
     if (subTab === "library") {
       if (!libEditable) return;
       saveLibrary(effectiveLib, reload);
-    } else {
+    } else if (!state.replacePending) {
       savePatch(state.code, { reset, reload });
     }
   };
@@ -66,6 +66,7 @@ export function CodeWorkbench({ state }: CodeWorkbenchProps) {
           <textarea
             className="code-editor"
             spellCheck={false}
+            readOnly={state.replacePending}
             value={state.code}
             onChange={(e) => setLocalCode(e.target.value)}
             onKeyDown={saveOnCtrlS}

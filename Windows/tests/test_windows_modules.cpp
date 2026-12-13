@@ -131,15 +131,20 @@ static void testWinUtils() {
     const bool sparse = h != INVALID_HANDLE_VALUE && DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &unused, nullptr) &&
                         SetFilePointerEx(h, end, nullptr, FILE_BEGIN) && SetEndOfFile(h);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    bool threw = false;
-    try {
-        up::readWholeFile(huge, got);
-    } catch (const std::exception&) {
-        threw = true;
+    if (!sparse) {
+        // A temp folder on a drive without sparse files (exFAT, FAT32) can't hold the fixture: only this check is skipped
+        std::cout << "SKIP: readWholeFile closing a file it can't hold (no sparse files in " << dir.string() << ")\n";
+    } else {
+        bool threw = false;
+        try {
+            up::readWholeFile(huge, got);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        HANDLE alone = CreateFileW(huge.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);  // only if nothing has it open
+        CHECK(threw && alone != INVALID_HANDLE_VALUE, "readWholeFile closes the file when it can't hold it");
+        if (alone != INVALID_HANDLE_VALUE) CloseHandle(alone);
     }
-    HANDLE alone = CreateFileW(huge.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);  // only if nothing has it open
-    CHECK(sparse && threw && alone != INVALID_HANDLE_VALUE, "readWholeFile closes the file when it can't hold it");
-    if (alone != INVALID_HANDLE_VALUE) CloseHandle(alone);
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
@@ -361,7 +366,7 @@ static void testMediaLimits() {
           "a small file that unpacks to hours is refused (" + err + ")");
     const fs::path longest = dir / "longest.wav";  // as long as the plug-in writes one: 64M samples
     CHECK(up::encodeFloatWavFile(longest, {{0.5f}}, 64 * 1024 * 1024, 48000, err) && up::decodeAudioFile(longest, buf, err) &&
-              buf.frames == 64 * 1024 * 1024 && buf.channels[0][0] == 0.5f,
+              buf.frames == 64 * 1024 * 1024 && buf.channels.size() == 1 && buf.channels[0].size() == 64 * 1024 * 1024 && buf.channels[0][0] == 0.5f,
           "the longest WAV the plug-in writes can be read back (" + err + ")");
     buf = {};
     fs::remove(longest);
@@ -372,6 +377,18 @@ static void testMediaLimits() {
     CHECK(!up::encodeFloatWavFile(out, {{1.0f}}, 1, 48000, err), "reports a WAV it can't replace");
     CloseHandle(h);
     CHECK(up::decodeAudioFile(out, buf, err) && buf.frames == 2, "and leaves the one that was there");
+    for (double rate : {0.5, 1e12, double(INFINITY), double(NAN)}) {
+        err.clear();
+        CHECK(!up::encodeFloatWavFile(out, {{1.0f}}, 1, rate, err) && !err.empty(),
+              "a sample rate a WAV can't hold is refused (" + std::to_string(rate) + ")");
+    }
+    CHECK(up::decodeAudioFile(out, buf, err) && buf.frames == 2, "and the WAV that was there is kept");
+    std::ifstream kept(out, std::ios::binary);
+    std::string keptBytes((std::istreambuf_iterator<char>(kept)), std::istreambuf_iterator<char>());
+    kept.close();
+    uint32_t keptRate = 0;
+    if (keptBytes.size() >= 28) std::memcpy(&keptRate, keptBytes.data() + 24, 4);
+    CHECK(keptRate == 48000, "with its own sample rate");
     h = CreateFileW(out.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     std::thread release([&] { Sleep(20); CloseHandle(h); });
     CHECK(up::encodeFloatWavFile(out, {{1.0f}}, 1, 48000, err), "a WAV another program holds for a moment is replaced");
@@ -1034,6 +1051,19 @@ static void testAISessionEffort() {
     const auto haiku = AISession::claudeRequestOptions("claude-haiku-5-5", "medium", true);
     CHECK(haiku.contains("output_config") && !haiku.contains("thinking"), "Haiku gets effort and no thinking block");
     CHECK(AISession::claudeRequestOptions("claude-sonnet-5-5", "low", false, false).empty(), "a refused output_config isn't sent again");
+    up::HttpSSEResult refused;
+    refused.statusCode = 400;
+    refused.errorBody = R"({"type":"error","error":{"type":"invalid_request_error","message":"output_config: Extra inputs are not permitted"}})";
+    CHECK(AISession::refusesEffort(refused), "a whole 400 about output_config refuses effort");
+    up::HttpSSEResult stopped = refused;
+    stopped.transportError = "cancelled";
+    CHECK(!AISession::refusesEffort(stopped), "a 400 cut short by Stop doesn't count as a refusal");
+    up::HttpSSEResult cut = refused;
+    cut.transportError = "stream read failed (WinHTTP error 12030)";
+    CHECK(!AISession::refusesEffort(cut), "nor does one the network cut short");
+    up::HttpSSEResult other = refused;
+    other.errorBody = R"({"error":{"message":"max_tokens: too large"}})";
+    CHECK(!AISession::refusesEffort(other), "a 400 about something else isn't about effort");
     const auto gemQuiet = AISession::geminiThinkingConfig("low", false), gemShown = AISession::geminiThinkingConfig("high", true);
     CHECK(gemQuiet.dump() == R"({"thinkingBudget":2048})" && gemShown.value("thinkingBudget", 0) == 10240 &&
               gemShown.value("includeThoughts", false),
@@ -1076,6 +1106,119 @@ static void testUnsavedEdits() {
     CHECK(e.unreadBy(UnsavedEdits::Chat, "saved"), "what an agent read before a save doesn't count after it");
 }
 
+static void testMidiBlockFullOfNotes() {
+    up::MidiBlock block;
+    const uint8_t on[3] = {144, 60, 100}, off[3] = {128, 60, 0}, silentOn[3] = {144, 61, 0}, cc[3] = {176, 1, 2};
+    int ons = 0, offs = 0, points = 0;
+    const auto count = [&](uint32_t, const uint8_t* bytes, uint32_t) {
+        if ((bytes[0] & 0xF0) == 0xB0) points++;
+        else if ((bytes[0] & 0xF0) == 0x80 || bytes[2] == 0) offs++;
+        else ons++;
+    };
+    for (int i = 0; i < 2048; i++) block.add(0, on, 3);
+    block.add(5, off, 3);
+    block.add(6, silentOn, 3);
+    block.sort();
+    block.take(UINT32_MAX, 10000, count);
+    CHECK(ons == 2046 && offs == 2, "a block full of notes that start still has room for the ends of notes");
+
+    block.clear();
+    ons = offs = points = 0;
+    for (int i = 0; i < 2047; i++) block.add(0, on, 3);
+    block.add(1, cc, 3);
+    block.add(5, off, 3);
+    block.sort();
+    block.take(UINT32_MAX, 10000, count);
+    CHECK(ons == 2047 && offs == 1 && points == 0, "a controller point still goes before a note that starts");
+
+    block.clear();
+    ons = offs = points = 0;
+    for (int i = 0; i < 2048; i++) block.add(0, off, 3);
+    block.add(5, on, 3);
+    block.add(6, off, 3);
+    block.sort();
+    block.take(UINT32_MAX, 10000, count);
+    CHECK(ons == 0 && offs == 2048, "a block full of note ends takes nothing more");
+}
+
+static void testFileSyncLinks() {
+    fs::path tmp = makeTempDir("up-filesync-links");
+    fs::path bundled = tmp / "bundled", empty = tmp / "empty", root = tmp / "root";
+    fs::create_directories(bundled);
+    fs::create_directories(empty);
+    up::FileSyncWin::writeTextFile(bundled / "library.js", "let a = 1;\n");
+    up::FileSyncWin::writeTextFile(bundled / "name.txt", "Default\n");
+    up::FileSyncWin::writeTextFile(empty / "library.js", "// empty\n");
+    up::FileSyncWin sync(bundled, empty, root);
+    const fs::path patches = root / "patches";
+    std::error_code ec;
+
+    // A removed file is unlinked by the poll that sees it: whatever is linked by the time the callback runs stays.
+    CHECK(sync.createPatch("A.js", "// a\n") && sync.createPatch("B.js", "// b\n"), "two patches");
+    sync.setLinkedPatch("A.js");
+    std::string linkedThen = "not called", told;
+    sync.onLinkedPatchChanged = [&](const std::string& text, bool removed) {
+        if (!removed) return;
+        linkedThen = sync.linkedPatch();
+        told = text;
+    };
+    fs::remove(patches / "A.js", ec);
+    sync.pollChanges(0);
+    CHECK(linkedThen.empty() && told == "A.js", "a removed patch is unlinked before anyone is told, and named (" + linkedThen + ")");
+
+    // An edit the poll reports is the link's text until another file is linked or the file is saved.
+    std::string edit;
+    bool currentThen = false;
+    sync.onLinkedPatchChanged = [&](const std::string& text, bool removed) {
+        if (removed) return;
+        edit = text;
+        currentThen = sync.linkedTextIs(text);
+    };
+    sync.setLinkedPatch("B.js");
+    up::FileSyncWin::writeTextFile(patches / "B.js", "// b2\n");
+    sync.pollChanges(0);
+    CHECK(edit == "// b2\n" && currentThen, "an edit outside is the linked text when it's reported");
+    CHECK(sync.writePatch("B.js", "// saved\n") && !sync.linkedTextIs(edit), "not once the file is saved");
+    sync.setLinkedPatch("A2.js", std::string("// b2\n"));
+    CHECK(sync.linkedTextIs("// b2\n") && !sync.linkedTextIs("// saved\n"), "nor once another file is linked");
+    sync.setLinkedPatch("");
+    CHECK(!sync.linkedTextIs(""), "nothing linked: no text is the link's");
+
+    // Linked again as it was, the text it was read with stays the baseline: an edit made in between is reported.
+    sync.setLinkedPatch("B.js");
+    const auto was = sync.linkedPatchState();
+    CHECK(was.name == "B.js" && was.known == std::optional<std::string>("// saved\n"), "the link and its text");
+    CHECK(sync.setPatchAside("// saved\n") == "B.js" && sync.linkedPatch().empty(), "set aside");
+    up::FileSyncWin::writeTextFile(patches / "B.js", "// edited meanwhile\n");
+    edit.clear();
+    sync.setLinkedPatch(was.name, was.known);
+    sync.pollChanges(0);
+    CHECK(edit == "// edited meanwhile\n", "an edit made while it was set aside is reported once it's linked again");
+
+    // History: a patch, an example of the same name and the library keep their versions apart.
+    const std::string id = sync.createLibraryNamed("Lab");
+    sync.setLibraryRef(up::LibraryRef{id, ""});
+    const std::string clash = "library-" + id + ".js";
+    CHECK(sync.writePatch("examples/" + clash, "// example\n") && sync.createPatch(clash, "// patch\n"), "an example and a patch of one name");
+    CHECK(!sync.snapshotPatch("examples/" + clash).empty() && !sync.snapshotPatch(clash).empty() && !sync.snapshotLibrary().empty(),
+          "each is copied to history");
+    std::string version;
+    sync.setLinkedPatch(clash);
+    auto versions = sync.versionsForFile("patch");
+    CHECK(versions.size() == 1 && sync.readVersion("patch", versions[0], version) && version == "// patch\n",
+          "a patch's versions are its own (" + std::to_string(versions.size()) + ")");
+    sync.setLinkedPatch("examples/" + clash);
+    versions = sync.versionsForFile("patch");
+    CHECK(versions.size() == 1 && sync.readVersion("patch", versions[0], version) && version == "// example\n",
+          "an example's versions are its own (" + std::to_string(versions.size()) + ")");
+    versions = sync.versionsForFile("library");
+    CHECK(versions.size() == 1 && sync.readVersion("library", versions[0], version) && version == sync.readLibrary(),
+          "the library's versions are its own (" + std::to_string(versions.size()) + ")");
+    sync.setLinkedPatch("");
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     testWinUtils();
     testMediaCodec();
@@ -1089,6 +1232,8 @@ int main() {
     testControlServerStops();
     testAISessionTurnEvents();
     testAISessionEffort();
+    testMidiBlockFullOfNotes();
+    testFileSyncLinks();
 
     std::cout << "up_win_tests: " << gPass << " passed, " << gFail << " failed\n";
     return gFail == 0 ? 0 : 1;

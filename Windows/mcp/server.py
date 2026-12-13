@@ -10,6 +10,7 @@ MIDI inside Ableton Live.
 
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.parse
@@ -76,10 +77,16 @@ def http_json(
         except Exception:
             return e.code, {"error": raw or str(e)}
     except Exception as e:
-        return 0, {"error": str(e)}
+        # A server that took the connection and didn't answer in time is there (busy with another client),
+        # unlike a port where nothing listens. urllib wraps a failed connect in URLError, one that timed out
+        # too (seen on Windows: a port of 127.0.0.1 where nothing listens isn't refused within discovery's
+        # 0.4 s), and lets a timeout waiting for the answer through as it is.
+        return 0, {"error": str(e), "answerTimedOut": isinstance(e, (TimeoutError, socket.timeout))}
 
 
-def discover_servers() -> List[Dict[str, Any]]:
+def discover_servers(silent: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+    """The servers that answer to their token. The ports that took the connection and didn't answer in
+    time go in `silent`: their instances are unknown, not absent."""
     candidates: List[Tuple[float, int, str]] = []
     d = local_app_data_dir()
     if d.exists():
@@ -104,8 +111,10 @@ def discover_servers() -> List[Dict[str, Any]]:
         if p in seen_ports:
             continue
         status, body = http_json(p, "/health", tok, timeout=0.4)
-        if status == 0:  # nothing answers there, whatever the token
+        if status == 0:  # no answer there, whatever the token
             seen_ports.add(p)
+            if silent is not None and isinstance(body, dict) and body.get("answerTimedOut"):
+                silent.append(p)
             continue
         if status == 200 and isinstance(body, dict) and body.get("ok"):
             seen_ports.add(p)
@@ -113,9 +122,10 @@ def discover_servers() -> List[Dict[str, Any]]:
     return live
 
 
-def all_instances() -> List[Dict[str, Any]]:
+def all_instances(silent: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+    """Every instance of the servers that answered. A server that didn't answer in time goes in `silent`."""
     out = []
-    for srv in discover_servers():
+    for srv in discover_servers(silent):
         port = srv["port"]
         tok = srv["token"]
         status, body = http_json(port, "/instances", tok, timeout=1.5)
@@ -125,22 +135,43 @@ def all_instances() -> List[Dict[str, Any]]:
                 inst["pid"] = srv.get("pid")
                 inst["_token"] = tok
                 out.append(inst)
+        elif silent is not None and status == 0 and isinstance(body, dict) and body.get("answerTimedOut"):
+            silent.append(port)
     return out
 
 
+def silent_note(silent: List[int]) -> str:
+    return (
+        f"{len(silent)} Universal Plug-In server(s) didn't answer in time (busy with another request?): "
+        "their instances aren't listed"
+    )
+
+
 def resolve_instance(instance_id: Optional[str]) -> Tuple[Optional[int], Optional[str], Optional[str], Optional[str]]:
-    insts = all_instances()
-    if not insts:
-        return None, None, None, (
-            "No running Universal Plug-In VST3 instances found. "
-            "Drop Universal Plug-In onto a track in Ableton Live first."
-        )
+    silent: List[int] = []
+    insts = all_instances(silent)
     if instance_id:
         for inst in insts:
             if inst.get("id") == instance_id:
                 return inst["serverPort"], inst["_token"], inst["id"], None
         ids = [i.get("id") for i in insts]
+        if silent:
+            return None, None, None, f"Instance '{instance_id}' not found; {silent_note(silent)}. Try again. Active instances: {ids}"
+        if not insts:
+            return None, None, None, (
+                "No running Universal Plug-In VST3 instances found. "
+                "Drop Universal Plug-In onto a track in Ableton Live first."
+            )
         return None, None, None, f"Instance '{instance_id}' not found. Active instances: {ids}"
+    # The one instance that answered isn't the only one when a server said nothing: it would be a guess.
+    if silent:
+        ids = [i.get("id") for i in insts]
+        return None, None, None, f"{silent_note(silent)}, so none is chosen for you; pass instance_id. Active: {ids}"
+    if not insts:
+        return None, None, None, (
+            "No running Universal Plug-In VST3 instances found. "
+            "Drop Universal Plug-In onto a track in Ableton Live first."
+        )
     if len(insts) == 1:
         return insts[0]["serverPort"], insts[0]["_token"], insts[0]["id"], None
     ids = [{"id": i.get("id"), "component": i.get("component"), "linkedPatch": i.get("linkedPatch")} for i in insts]
@@ -159,7 +190,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "instance_id": {"type": "string", "description": "Optional instance ID from list_instances (auto-selected if only one instance is open)."}
+                "instance_id": {"type": "string", "description": "Optional instance ID from list_instances (auto-selected if only one instance is open and every running DAW answered; otherwise required)."}
             },
         },
     },
@@ -375,8 +406,12 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if missing:
         return {"ok": False, "error": f"{name} needs {', '.join(missing)}"}
     if name == "list_instances":
-        cleaned = [{k: v for k, v in i.items() if k != "_token"} for i in all_instances()]
-        return {"instances": cleaned}
+        silent: List[int] = []
+        cleaned = [{k: v for k, v in i.items() if k != "_token"} for i in all_instances(silent)]
+        listed: Dict[str, Any] = {"instances": cleaned}
+        if silent:
+            listed["note"] = silent_note(silent)
+        return listed
 
     port, tok, iid, err = resolve_instance(args.get("instance_id"))
     if err or port is None or tok is None or iid is None:
@@ -477,7 +512,9 @@ def handle_rpc(req: Any) -> Optional[Dict[str, Any]]:
         return rpc_error(None, -32600, "Invalid request: expected a JSON object")
     req_id = req.get("id")
     method = req.get("method", "")
-    params = req.get("params") or {}
+    params = req.get("params")
+    if params is None:  # omitted; an empty array or string is not an object
+        params = {}
     if not isinstance(params, dict):
         return rpc_error(req_id, -32602, "Invalid params: expected an object") if req_id is not None else None
 
@@ -499,7 +536,9 @@ def handle_rpc(req: Any) -> Optional[Dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
         tname = params.get("name", "")
-        targs = params.get("arguments") or {}
+        targs = params.get("arguments")
+        if targs is None:
+            targs = {}
         if not isinstance(tname, str) or not isinstance(targs, dict):
             return rpc_error(req_id, -32602, "Invalid params: name must be a string and arguments an object")
         res = call_tool(tname, targs)

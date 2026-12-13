@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -72,9 +73,12 @@ public:
     static bool storeApiKey(const std::string& key, const std::string& activeModel, bool* storedAsGemini = nullptr);
     static bool deleteApiKey(bool gemini);
     // The request fields effort and thinking give, apart from the rest of the request. Effort is sent on every
-    // request, whether or not thinking is shown; `withEffort` false once the API has refused `output_config`.
+    // request, whether or not thinking is shown; `withEffort` false once the API has refused `output_config`
+    // for this model and effort.
     static nlohmann::json claudeRequestOptions(const std::string& model, const std::string& effort, bool showThinking,
                                                bool withEffort = true);
+    // Whether a request was answered with a 400 about effort: a whole answer, not one cut short by Stop or the network.
+    static bool refusesEffort(const HttpSSEResult& http);
     static nlohmann::json geminiThinkingConfig(const std::string& effort, bool showThinking);
 
 private:
@@ -113,7 +117,9 @@ private:
     std::mutex emitMu_;  // held while an event of a turn is given, and while restoreState() changes the conversation
 
     std::atomic<bool> busy_{false};
-    std::atomic<bool> effortRefused_{false};  // the Anthropic API answered 400 to `output_config`: sent without it from then on
+    // The model and effort pairs the Anthropic API answered 400 to `output_config` for: sent without it from then
+    // on. Another model or effort is asked with it again. Under mu_.
+    std::set<std::string> effortRefusedFor_;
     HttpCancelToken cancelToken_;
     std::thread worker_;
 };

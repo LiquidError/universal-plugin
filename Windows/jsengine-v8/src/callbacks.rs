@@ -146,7 +146,7 @@ pub fn cb_declare_param(
 pub fn cb_media_request(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
+    mut rv: v8::ReturnValue,
 ) {
     let e = match unsafe { engine_from_args(&args) } {
         Some(e) => e,
@@ -158,10 +158,14 @@ pub fn cb_media_request(
     let Some(name) = arg_string(scope, args.get(0)) else { return };
     if let Ok(mut st) = e.status.lock() {
         // runtime.js asks once per name. A cap all the same, for a patch that makes up names in a loop:
-        // the list is scanned under the status lock and the host queues a decode for each.
-        if st.media_requests.len() < 1024 && !st.media_requests.iter().any(|s| s == &name) {
+        // the list is scanned under the status lock and the host queues a decode for each. false = not
+        // queued (runtime.js says so and asks again later); a name already waiting counts as queued.
+        let queued = st.media_requests.iter().any(|s| s == &name);
+        let admitted = queued || st.media_requests.len() < 1024;
+        if !queued && admitted {
             st.media_requests.push(name);
         }
+        rv.set_bool(admitted);
     }
 }
 
@@ -178,11 +182,6 @@ pub fn cb_media_write(
         throw_error(scope, "media.write(name, [channels], { sampleRate })");
         return;
     }
-    if e.pending_media_writes_count.load(Ordering::Acquire) >= JSE_MEDIA_MAX_PENDING_WRITES {
-        throw_error(scope, "media.write(): too many pending writes");
-        return;
-    }
-
     let Some(name) = arg_string(scope, args.get(0)) else { return };
     let Some(sample_rate) = arg_number(scope, args.get(2), 48000.0) else { return };
     let arr = match v8::Local::<v8::Object>::try_from(args.get(1)) {
@@ -225,6 +224,12 @@ pub fn cb_media_write(
             min_frames = frames;
         }
         arrays.push(ta);
+    }
+    // After the last step that can run the patch (a getter above may have written one itself), and
+    // nothing runs it from here to the count: only the host taking writes changes it meanwhile.
+    if e.pending_media_writes_count.load(Ordering::Acquire) >= JSE_MEDIA_MAX_PENDING_WRITES {
+        throw_error(scope, "media.write(): too many pending writes");
+        return;
     }
 
     if min_frames == 0 || (min_frames as u64) * (n as u64) > 64u64 * 1024 * 1024 {

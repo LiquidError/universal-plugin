@@ -302,7 +302,7 @@ Use `fill: var(--accent)` in SVG, `getComputedStyle(el).getPropertyValue('--acce
 
 ## Audio files
 
-Audio files live in `~/Music/Universal Plug-In/media/`. A patch reads one with `const table = media("basic-shapes.wav")`, declared like a param. The handle has `.ready`, `.channels[]` as Float32Arrays, `.frames`, `.sampleRate`, `.error`, and `.onLoad(fn)`. The plug-in decodes the file off the audio thread (WAV, AIFF, CAF, MP3, M4A: whatever the system decodes) and hands it over at a block boundary. A file that changes on disk is reloaded, and `onLoad` fires again. Handles are kept by name across saves, so a save never re-reads a file.
+Audio files live in `~/Music/Universal Plug-In/media/`. A patch reads one with `const table = media("basic-shapes.wav")`, declared like a param. The handle has `.ready`, `.channels[]` as Float32Arrays, `.frames`, `.sampleRate`, `.error`, and `.onLoad(fn)`. The plug-in decodes the file off the audio thread (WAV, AIFF, CAF, MP3, M4A: whatever the system decodes) and hands it over at a block boundary. A file that changes on disk is reloaded, and `onLoad` fires again. Handles are kept by name across saves, so a save never re-reads a file. On Windows the engine takes at most 1024 file names at once: past that, `.error` says so and the file is asked for again at the next save that calls `media()` with its name.
 
 `media.files` is the folder's listing, kept current (`media.onChange(fn)`). So `param("Wavetable", { choices: media.files })` is a Logic menu of your files. It's fixed at compile, so ⌘S after dropping in a new one.
 

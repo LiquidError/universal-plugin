@@ -101,9 +101,11 @@ impl V8Worker {
                         }));
                         false
                     });
-                    // Last, so the status is there for whoever sees the number.
+                    // Last, so the status is there for whoever sees the number. (A block that stopped
+                    // before its compile step ended ran nothing after it: the status is still the one.)
                     unsafe {
-                        let e = &*engine;
+                        let e = &mut *engine;
+                        e.note_compile_result();
                         e.completed_compile.store(e.taken_compile, Ordering::Release);
                     }
                     let mut slot = mu.lock().unwrap();
@@ -158,12 +160,46 @@ impl V8Worker {
 pub struct PendingSource {
     pub source: String,
     pub decls: Option<[JSEParamDecl; JSE_MAX_PARAMS]>,
+    pub request: u64,
 }
 
 pub struct PendingLibrary {
     pub source: String,
     pub name: String,
+    pub request: u64,
 }
+
+/// What waits for the worker. A request is numbered under this lock, after it is in its place, so a
+/// worker holding the lock finds every request counted so far here or replaced by a newer one here.
+#[derive(Default)]
+pub struct PendingRequests {
+    pub source: Option<PendingSource>,
+    pub library: Option<PendingLibrary>,
+    pub reset: u64, // the request's number; 0 = none
+}
+
+/// The requests one block took: every number from `first` to `last`. Those named here ran; any other
+/// was replaced in its place by a newer one before the worker got to it, and never ran.
+#[derive(Clone, Copy, Default)]
+pub struct TakenRequests {
+    pub first: u64,
+    pub last: u64,
+    pub source: u64,
+    pub library: u64,
+    pub reset: u64,
+}
+
+/// A block's requests and the status they came to, before anything else that block ran (a media
+/// callback, reset(), process()) changed the live status.
+#[derive(Default)]
+pub struct CompileResult {
+    pub taken: TakenRequests,
+    pub status: String,
+    pub is_error: bool,
+    pub library: String,
+}
+
+pub const JSE_COMPILE_RESULTS: usize = 8;
 
 pub struct MediaDelivery {
     pub name: String,
@@ -192,6 +228,10 @@ pub struct StatusState {
     pub decls_values_changed: bool,
     pub published_decls: [JSEParamDecl; JSE_MAX_PARAMS],
     pub media_requests: Vec<String>,
+    // The newest blocks that took requests, oldest overwritten first; results_last = the newest one's last.
+    pub results: [CompileResult; JSE_COMPILE_RESULTS],
+    pub results_next: usize,
+    pub results_last: u64,
 }
 
 impl Default for StatusState {
@@ -206,6 +246,9 @@ impl Default for StatusState {
             decls_values_changed: false,
             published_decls: [JSEParamDecl::default(); JSE_MAX_PARAMS],
             media_requests: Vec::new(),
+            results: std::array::from_fn(|_| CompileResult::default()),
+            results_next: 0,
+            results_last: 0,
         }
     }
 }
@@ -251,6 +294,10 @@ pub struct JSEngine {
     pub runtime_source: Option<String>,
     pub library_source: Option<String>,
     pub library_name: Option<String>,
+    // The running library's own evaluation error ("" = none), and whether library_text holds a refused
+    // library's error instead: submitting the running library again puts its own back.
+    pub library_own_error: String,
+    pub library_refused: bool,
     pub media_files_json: Option<String>,
 
     pub sample_rate: f64,
@@ -269,21 +316,25 @@ pub struct JSEngine {
     pub prev_values: [f32; JSE_MAX_PARAMS],
 
     // Cross-thread state (render thread uses try_lock to stay non-blocking)
-    pub pending_source: Mutex<Option<PendingSource>>,
-    pub pending_library: Mutex<Option<PendingLibrary>>,
+    pub pending: Mutex<PendingRequests>,
     pub media_deliveries: Mutex<Vec<MediaDelivery>>,
     pub pending_media_files: Mutex<Option<String>>,
     pub media_writes: AtomicPtr<JSEMediaWrite>,
     pub pending_media_writes_count: AtomicUsize,
 
-    pub pending_reset: AtomicBool,
     pub pending_host_reset: AtomicBool,
 
-    // Compile requests are numbered: how many there were (each counted after it is in its slot), how
-    // many the worker has taken, and how many of those are done, with their status.
+    // Compile requests are numbered: how many there were (each counted under `pending`, once it is
+    // there), how many the worker has taken, and how many of those are done, with their status.
     pub requested_compile: AtomicU64,
+    // Unique per engine in this process: the thread-local "last request" is keyed on it, not on the
+    // address, which a new engine may get after an old one is freed.
+    pub serial: u64,
     pub taken_compile: u64,
     pub completed_compile: AtomicU64,
+    // This block's requests, and whether their result is still to be recorded.
+    pub block_taken: TakenRequests,
+    pub result_due: bool,
 
     // MPSC MIDI queue (multiple producers UI/ControlServer guarded by midi_producer_lock;
     // single render-thread consumer reads lock-free via acquire/release)
@@ -372,6 +423,26 @@ impl JSEngine {
                 st.dirty = true;
             }
         }
+    }
+
+    /// On the worker, once this block's requests have done what they do: keeps their result apart from
+    /// the live status, which the rest of the block may change.
+    pub fn note_compile_result(&mut self) {
+        if !self.result_due {
+            return;
+        }
+        self.result_due = false;
+        let taken = self.block_taken;
+        let mut g = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *g;
+        let i = st.results_next;
+        let r = &mut st.results[i];
+        r.taken = taken;
+        r.status.clone_from(&st.status_text);
+        r.is_error = st.is_error;
+        r.library.clone_from(&st.library_text);
+        st.results_next = (i + 1) % JSE_COMPILE_RESULTS;
+        st.results_last = taken.last;
     }
 
     pub fn log_append(&self, line: &str) {
@@ -669,6 +740,8 @@ impl JSEngine {
                     |tc| eval_script(tc, &lib_src, &lib_name),
                 ) {
                     self.status_setc(true, true, msg.clone());
+                    self.library_own_error.clone_from(&msg);
+                    self.library_refused = false;
                     if self.watchdog.heap_full.load(Ordering::Relaxed) != 0 {
                         self.status_set(true, msg);
                         return false;
@@ -678,6 +751,8 @@ impl JSEngine {
             }
         }
         self.library_status_clear();
+        self.library_own_error.clear();
+        self.library_refused = false;
         true
     }
 
@@ -978,6 +1053,7 @@ impl JSEngine {
             Ok(_) => true,
             Err(msg) => {
                 self.status_setc(true, true, msg);
+                self.library_refused = true;
                 false
             }
         }
@@ -997,26 +1073,45 @@ impl JSEngine {
         }
         let frames = frames_req.min(self.max_frames);
 
-        // Before the slots are read: every request counted by now is in one of them.
-        let requested = self.requested_compile.load(Ordering::Acquire);
-        let mut all_taken = true;
+        // Non-blocking: a block that can't get at them leaves them all for the next one. Read under the
+        // lock, the count covers exactly what is taken (or was replaced by it).
+        let (mut reset, mut library, mut source) = (0, None, None);
+        if let Ok(mut p) = self.pending.try_lock() {
+            let requested = self.requested_compile.load(Ordering::Acquire);
+            if requested > self.taken_compile {
+                reset = std::mem::take(&mut p.reset);
+                library = p.library.take();
+                source = p.source.take();
+                self.block_taken = TakenRequests {
+                    first: self.taken_compile + 1,
+                    last: requested,
+                    source: source.as_ref().map_or(0, |s: &PendingSource| s.request),
+                    library: library.as_ref().map_or(0, |l: &PendingLibrary| l.request),
+                    reset,
+                };
+                self.taken_compile = requested;
+                self.result_due = true;
+            }
+        }
 
-        if self.pending_reset.swap(false, Ordering::AcqRel) {
+        if reset != 0 {
             self.teardown_context_on_worker();
             self.needs_rebuild = true;
         }
 
-        // Non-blocking try_lock on cross-thread control channels
-        let library = self.pending_library.try_lock().map(|mut g| g.take());
-        all_taken &= library.is_ok();
-        if let Some(lp) = library.ok().flatten() {
+        if let Some(lp) = library {
             let same = match &self.library_source {
                 Some(cur) => cur == &lp.source,
                 None => lp.source.is_empty(),
             };
             if same {
                 self.library_name = Some(lp.name);
-                if let Ok(mut st) = self.status.lock() {
+                if self.library_refused {
+                    // What was refused since is no longer asked for: the running library's own error, if any.
+                    self.library_refused = false;
+                    let own = self.library_own_error.clone();
+                    self.status_setc(true, false, own);
+                } else if let Ok(mut st) = self.status.lock() {
                     st.dirty = true;
                 }
             } else if !lp.source.is_empty() && self.v8rt.isolate.is_some() && self.ctx_usable {
@@ -1042,9 +1137,7 @@ impl JSEngine {
             }
         }
 
-        let source = self.pending_source.try_lock().map(|mut g| g.take());
-        all_taken &= source.is_ok();
-        if let Some(p) = source.ok().flatten() {
+        if let Some(p) = source {
             self.current_source = Some(p.source);
             if let Some(decls) = p.decls {
                 for i in 0..JSE_MAX_PARAMS {
@@ -1056,9 +1149,6 @@ impl JSEngine {
                 }
             }
             self.needs_rebuild = true;
-        }
-        if all_taken {
-            self.taken_compile = requested;
         }
 
         if self.muted && !self.needs_rebuild {
@@ -1086,6 +1176,8 @@ impl JSEngine {
                 return false;
             }
         }
+        // What this block's requests came to, before the media callbacks, reset() and process() below.
+        self.note_compile_result();
 
         // After each step that runs a script: once that has filled the heap, nothing more runs in there.
         if self.ctx_usable {

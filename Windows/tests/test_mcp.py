@@ -6,6 +6,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -190,6 +191,65 @@ class TestMcpServer(unittest.TestCase):
             sys.stdin, sys.stdout = real_in, real_out
         self.assertEqual([a.get("id") for a in answers], [None, 3])
         self.assertIn("result", answers[1])
+
+    def test_params_and_arguments_that_are_not_objects_are_refused_even_when_empty(self):
+        for params in ([], "", 0, False):
+            ping = mcp_server.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": params})
+            self.assertEqual(ping.get("error", {}).get("code"), -32602, repr(params))
+        self.assertIn("result", mcp_server.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        MockControlHandler.last_request = {}
+        for args in ([], "", 0, False):
+            call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "set_patch", "arguments": args}}
+            self.assertEqual(mcp_server.handle_rpc(call).get("error", {}).get("code"), -32602, repr(args))
+        self.assertEqual(MockControlHandler.last_request, {})
+        omitted = mcp_server.handle_rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_instances"}})
+        self.assertFalse(omitted["result"]["isError"])
+
+    def _free_port(self) -> int:
+        for port in range(mcp_server.PORT_MIN, mcp_server.PORT_MAX + 1):
+            if port == self.port:
+                continue
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+            finally:
+                s.close()
+        raise RuntimeError("no free port in the control range")
+
+    def test_a_server_that_does_not_answer_in_time_stops_an_untargeted_call(self):
+        # A server busy with another request: it takes the connection and says nothing
+        busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        busy.bind(("127.0.0.1", self._free_port()))
+        busy.listen(4)
+        busy_file = Path(self.tmp_dir.name) / "server-busy.json"
+        busy_file.write_text(json.dumps({"port": busy.getsockname()[1], "token": "busy-token"}), encoding="utf-8")
+        try:
+            MockControlHandler.last_request = {}
+            res = mcp_server.call_tool("set_patch", {"code": "// new"})
+            self.assertFalse(res["ok"])
+            self.assertIn("instance_id", res["error"])
+            self.assertNotEqual(MockControlHandler.last_request.get("method"), "POST")
+            listed = mcp_server.call_tool("list_instances", {})
+            self.assertEqual(len(listed["instances"]), 1)
+            self.assertIn("didn't answer", listed.get("note", ""))
+            # Named, the instance that answered is still reached
+            state = mcp_server.call_tool("get_state", {"instance_id": "inst/1"})
+            self.assertEqual(state.get("id"), "inst/1")
+        finally:
+            busy_file.unlink()
+            busy.close()
+
+    def test_a_port_where_nothing_listens_is_absent_and_the_one_instance_is_chosen(self):
+        gone_file = Path(self.tmp_dir.name) / "server-gone.json"
+        gone_file.write_text(json.dumps({"port": self._free_port(), "token": "gone-token"}), encoding="utf-8")
+        try:
+            state = mcp_server.call_tool("get_state", {})
+            self.assertEqual(state.get("id"), "inst/1")
+        finally:
+            gone_file.unlink()
 
     def test_missing_arguments_are_refused_and_empty_ones_are_not(self):
         MockControlHandler.last_request = {}

@@ -572,6 +572,16 @@ void FileSyncWin::setLinkedPatch(const std::string& name, const std::optional<st
     if (known) lastLinkedContent_ = normalizeLF(ensureUtf8(*known));  // as readPatch returns it
 }
 
+FileSyncWin::LinkedPatchState FileSyncWin::linkedPatchState() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return {linkedPatch_, lastLinkedContent_};
+}
+
+bool FileSyncWin::linkedTextIs(const std::string& text) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return !linkedPatch_.empty() && lastLinkedContent_ == text;
+}
+
 bool FileSyncWin::isValidFileName(const std::string& name) {
     if (name.size() < 4 || name.size() > 80) return false;
     if (name.rfind(".js") != name.size() - 3) return false;
@@ -837,11 +847,14 @@ bool FileSyncWin::isExample(const std::string& source) const {
 
 // The folder in history/ of a patch's versions. A library's are in "library-<id>", so a patch whose name
 // would give the same folder (Windows ignores case, and spaces and dots at the end) gets one inside it
-// instead, which the library's list doesn't show.
-static std::string historyStemForPatch(const std::string& name) {
+// instead, which the library's list doesn't show. An example's are in "examples/<library id>/<name>":
+// a folder inside another is never listed as a version, and no patch's name has a slash.
+static std::string historyStemForPatch(const std::string& name, const std::string& libraryId) {
     std::string n = name;
-    if (n.rfind("examples/", 0) == 0) n = n.substr(9);
+    const bool example = n.rfind("examples/", 0) == 0;
+    if (example) n = n.substr(9);
     if (n.size() > 3 && n.rfind(".js") == n.size() - 3) n = n.substr(0, n.size() - 3);
+    if (example) return "examples/" + libraryId + "/" + n;
     std::string folder = n.substr(0, n.find_last_not_of(" .") + 1);
     for (auto& c : folder) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     if (folder.rfind("library-", 0) == 0 && isValidLibraryId(folder.substr(8))) return folder + "/patch";
@@ -851,7 +864,7 @@ static std::string historyStemForPatch(const std::string& name) {
 std::string FileSyncWin::stemForFileLocked(const std::string& file) const {
     if (file == "library") return "library-" + library_.ref.id;
     if (linkedPatch_.empty()) return {};
-    return historyStemForPatch(linkedPatch_);
+    return historyStemForPatch(linkedPatch_, library_.ref.id);
 }
 
 std::string FileSyncWin::saveSnapshotLocked(const std::string& stem, const std::string& content) const {
@@ -883,7 +896,7 @@ std::string FileSyncWin::snapshotPatch(const std::string& name) const {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     std::string src;
     if (!readPatch(name, src)) return {};
-    return saveSnapshotLocked(historyStemForPatch(name), src);
+    return saveSnapshotLocked(historyStemForPatch(name, library_.ref.id), src);
 }
 
 std::string FileSyncWin::snapshotLibrary() const {
@@ -1013,6 +1026,9 @@ void FileSyncWin::pollChanges(uint64_t everyMs) {
                     linkedSrc = cur;
                 }
             } else if (isMissing(patchPathForLocked(linkedPatch_))) {
+                // Unlinked here, not by the callback: a patch linked by then is another's, and stays.
+                linkedSrc = linkedPatch_;
+                linkedPatch_.clear();
                 lastLinkedContent_.reset();
                 fireLinked = true;
                 linkedRemoved = true;

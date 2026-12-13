@@ -7,6 +7,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+# A relative -Dest is where PowerShell is; the .NET calls below would read it from the process's own
+# working directory, which Set-Location doesn't move.
+$Dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dest)
 
 # Support both:
 #   1) Unzipped GitHub Release folder (UniversalPlugin.vst3 sits right beside install.ps1)
@@ -171,8 +174,16 @@ try {
     if ($parent -and (-not (Test-Path $parent))) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    foreach ($leftover in $staged, $previous) {
-        if (Test-Path $leftover) { Remove-Item -Recurse -Force $leftover }
+    if (Test-Path $staged) { Remove-Item -Recurse -Force $staged }
+    # A .old is the installation an earlier run moved aside. Without a bundle in its place that run
+    # stopped before the new one went in: it is put back, so there is always one to fall back on.
+    # Beside an installed bundle it is a leftover.
+    if (Test-Path $previous) {
+        if (Test-Path $destPath) {
+            Remove-Item -Recurse -Force $previous
+        } else {
+            [System.IO.Directory]::Move($previous, $destPath)
+        }
     }
     Copy-Item -Recurse -Force $src $staged
     if (Test-Path $destPath) {

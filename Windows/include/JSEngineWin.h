@@ -20,8 +20,25 @@ uint64_t JSEngineRequestedCompile(JSEngine *e);
 // while the host renders, at the end of a block.
 uint64_t JSEngineCompletedCompile(JSEngine *e);
 
+// Any thread. The number of the newest request this thread made to this engine (0 if none): read it
+// right after the request, and it is that request's, whatever other threads asked for meanwhile.
+uint64_t JSEngineLastRequestFromThisThread(JSEngine *e);
+
+// Any thread. What request `request` came to, with the status (patch text, isError, library text)
+// of the block that took it, as it was right after that block's compiles: a media callback, reset()
+// or process() in that block or later changes JSEngineCopyStatus's status, never this. Each block
+// takes every request waiting, so one result answers all of them (a library and a patch saved
+// together). Doesn't touch JSEngineCopyStatus's "changed" flag. Buffers may be NULL. Returns:
+#define JSE_COMPILE_PENDING 0    // not taken yet (or request 0): texts empty
+#define JSE_COMPILE_DONE 1       // it ran: the texts are what it came to
+#define JSE_COMPILE_REPLACED 2   // a newer request of its kind took its place before the engine got to it, so
+                                 // it never ran: the texts are what that block (and the newer one) came to
+#define JSE_COMPILE_FORGOTTEN 3  // done, but 8 newer blocks have taken requests since: texts empty
+int JSEngineCopyCompileResult(JSEngine *e, uint64_t request, char *status, size_t statusCap, bool *isError,
+                              char *library, size_t libraryCap);
+
 // Render thread. How many more events JSEnginePushMIDI takes before the block is full (0 before
-// JSEngineAllocate). JSEngineDrainQueuedMIDI uses the same room.
+// JSEngineAllocate). JSEngineDrainQueuedMIDI uses the same room and leaves what doesn't fit queued.
 uint32_t JSEngineMIDIRoom(JSEngine *e);
 
 // Any thread but the render thread. JSEngineQueueMIDI, and whether the event got a place.

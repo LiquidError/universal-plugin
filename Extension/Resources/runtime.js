@@ -90,12 +90,14 @@
       // is asked for again afterwards. (Found by name: that works for every version of the library.)
       const scopes = () => { try { const l = g.scopes(); return Array.isArray(l) ? l : []; } catch (e) { return []; } };
       const watched = scopes().slice();
+      const put = (l, was) => { l.length = 0; for (const x of was) l.push(x); };
       return () => {
-        lists.push([scopes(), watched]);
-        for (const [l, was] of lists) { l.length = 0; for (const x of was) l.push(x); }
+        for (const [l, was] of lists) put(l, was);
         for (const [p, was] of fields) Object.assign(p, was);
         this.hooks = hooks; frameMode = mode; paramCount = params; probeCount = probes;
         prevParams = prev; thisParams = byName;
+        // Last and on its own: a library's list may refuse it (frozen), and the rest is back by then.
+        try { put(scopes(), watched); } catch (e) {}
       };
     },
 
@@ -322,11 +324,24 @@
   function media(name) {
     if (typeof name !== 'string' || !name || name.indexOf('/') >= 0 || name.indexOf('..') >= 0) throw new Error('media(): pass a file name in media/, like "table.wav"');
     let h = mediaHandles.get(name);
-    if (!h) {
-      h = new Media(name); mediaHandles.set(name, h);
-      if (typeof g.__mediaRequest === 'function') g.__mediaRequest(name);
-    }
+    if (!h) { h = new Media(name); mediaHandles.set(name, h); h._refusedIn = -1; ask(h); }
+    // Refused (the host had too many names waiting): asked again by the next compile that wants it.
+    else if (h._refusedIn >= 0 && h._refusedIn !== rt.compileCount) ask(h);
     return h;
+  }
+  // A host whose __mediaRequest returns false didn't take the name (the Windows engine, at 1024 waiting).
+  function ask(h) {
+    if (typeof g.__mediaRequest !== 'function') return;
+    if (g.__mediaRequest(h.name) !== false) {
+      if (h._refusedIn >= 0) h.error = '';
+      h._refusedIn = -1;
+      return;
+    }
+    if (h._refusedIn < 0) {
+      h.error = 'too many files asked for at once: asked again at the next save';
+      g.log('media/' + h.name + ': ' + h.error);
+    }
+    h._refusedIn = rt.compileCount;
   }
   media.files = [];
   media.onChange = function (fn) { mediaListeners.push(fn); };

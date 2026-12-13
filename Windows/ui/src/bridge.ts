@@ -120,6 +120,11 @@ export interface StudioState {
   /** The patch as it was last saved or loaded. `code` is that with the edits made in the Code tab. */
   savedCode: string;
   codeDirty: boolean;
+  /**
+   * The page shows a canvas or a preset that native hasn't taken yet. The Code tab takes no edits
+   * until it answers: a refusal goes back to the patch native holds, which they weren't made to.
+   */
+  replacePending: boolean;
   libraryCode: string;
   /** The library with edits that aren't saved. Null without any. */
   libraryEdits: string | null;
@@ -184,6 +189,7 @@ const initialState: StudioState = {
   shippedCode: "",
   savedCode: DEFAULT_PATCH,
   codeDirty: false,
+  replacePending: false,
   libraryCode: "",
   libraryEdits: null,
   status: "Connecting to audio engine…",
@@ -280,6 +286,7 @@ window.__upPostNative = postNative;
 // Local UI actions
 /** Edits in the Code tab. Native holds them too, since this page goes away with the window. */
 export function setLocalCode(code: string) {
+  if (state.replacePending) return;
   setState({ code, codeDirty: code !== state.savedCode });
   postNative({ type: "unsaved", file: "patch", code, base: state.savedCode });
 }
@@ -327,7 +334,8 @@ const replaceAnswers: {
 export function replacePatch(code: string): Promise<boolean> {
   const current = state.code;
   const before = { code: current, savedCode: state.savedCode, codeDirty: state.codeDirty };
-  setState({ code, savedCode: code, codeDirty: false });
+  // Outside the plug-in (vite in a browser) no answer ever comes.
+  setState({ code, savedCode: code, codeDirty: false, replacePending: isNativeWebView() });
   // An agent's, if it asked for this: native refuses it once the agent has stopped waiting.
   postNative({ type: "replacePatch", code, current, agentRequest: window.__upAgentRequest });
   return new Promise((answer) => replaceAnswers.push({ before, answer }));
@@ -567,17 +575,22 @@ export function initNativeBridge(): void {
   };
   w.__setCode = (code: string, _fromFile?: boolean, edits?: string | null) => setCode(code, edits);
   w.__setShippedCode = (code: string) => setState({ shippedCode: String(code || "") });
+  const stillPending = () => replaceAnswers.some((r) => r.before);
   w.__replaceRefused = () => {
     const refused = replaceAnswers.shift();
     if (refused?.before) {
       // A replacement sent since shows now. If it is refused too, the patch to go back to is this one.
       const later = replaceAnswers.find((r) => r.before);
       if (later) later.before = refused.before;
-      else setState(refused.before);
+      else setState({ ...refused.before, replacePending: false });
     }
     refused?.answer?.(false);
   };
-  w.__replaceAccepted = () => replaceAnswers.shift()?.answer?.(true);
+  w.__replaceAccepted = () => {
+    const accepted = replaceAnswers.shift();
+    if (state.replacePending && !stillPending()) setState({ replacePending: false });
+    accepted?.answer?.(true);
+  };
   w.__replaceCode = (code: string) => setCode(code);
   w.__setLibraryCode = (code: string, _fromFile?: boolean, edits?: string | null) => {
     setState({ libraryCode: String(code || ""), libraryEdits: edits ?? null });
@@ -985,12 +998,15 @@ export function initNativeBridge(): void {
                 const inp = b.input && typeof b.input === "object" ? (b.input as Record<string, unknown>) : undefined;
                 const result = results.get(b.id);
                 const ok = result !== undefined && result.is_error !== true;
+                // No result yet: native adds them once every tool of the round has run. Running if a
+                // turn is (the state comes before the history); the last message decides below.
+                const running = result === undefined && chat.busy;
                 steps.push({
                   id: typeof b.id === "string" ? b.id : `hstep-${i}-${steps.length}`,
                   name: b.name,
                   label: formatToolLabel(b.name, inp),
-                  status: ok ? "done" : "error",
-                  detail: ok ? undefined : failureText(result?.content),
+                  status: ok ? "done" : running ? "running" : "error",
+                  detail: ok || running ? undefined : failureText(result?.content),
                 });
               }
             }
@@ -1012,6 +1028,14 @@ export function initNativeBridge(): void {
           } else if (role === "user" && text.trim()) {
             restored.push({ id: `h-${i}`, role, text });
           }
+        }
+        // Only the turn in progress is still running: its answer is the last message, and what
+        // follows (results, more text) goes on in it. A tool without a result before it didn't finish.
+        const lastMsg = restored[restored.length - 1];
+        const live = chat.busy && lastMsg?.role === "assistant" ? lastMsg : undefined;
+        for (const m of restored) {
+          if (m === live) m.streaming = true;
+          else if (m.steps) m.steps = m.steps.map((s) => (s.status === "running" ? { ...s, status: "error" as const } : s));
         }
         chat.messages = restored;
       } else if (ev.ev === "turnStart") {

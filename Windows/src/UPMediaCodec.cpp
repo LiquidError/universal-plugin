@@ -441,32 +441,43 @@ static bool decodeViaMediaFoundation(const fs::path& p, MediaBuffer& out, std::s
         }
         if (!sample) continue;
 
+        // A sample whose audio can't be reached is a damaged read, not one to leave out: the rest would be
+        // a shorter sound that looks whole.
         IMFMediaBuffer* buf = nullptr;
-        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-            BYTE* ptr = nullptr;
-            DWORD len = 0;
-            if (SUCCEEDED(buf->Lock(&ptr, nullptr, &len)) && ptr && len >= numCh * sizeof(float)) {
-                size_t frames = len / (numCh * sizeof(float));
-                const float* fptr = reinterpret_cast<const float*>(ptr);
-                if ((totalFrames + frames) * outChannels > kMaxMediaSamplesTotal) {
-                    frames = 0;
-                    hitCap = true;
-                }
-                for (unsigned int c = 0; c < outChannels; c++) {
-                    chans[c].reserve(chans[c].size() + frames);
-                }
-                for (size_t f = 0; f < frames; f++) {
-                    const size_t base = f * numCh;
-                    for (unsigned int c = 0; c < outChannels; c++) {
-                        float v = fptr[base + c];
-                        chans[c].push_back(std::isfinite(v) ? v : 0.0f);
-                    }
-                }
-                totalFrames += frames;
-                buf->Unlock();
-            }
-            buf->Release();
+        if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) {
+            if (buf) buf->Release();
+            sample->Release();
+            failed = true;
+            break;
         }
+        BYTE* ptr = nullptr;
+        DWORD len = 0;
+        if (FAILED(buf->Lock(&ptr, nullptr, &len))) {
+            buf->Release();
+            sample->Release();
+            failed = true;
+            break;
+        }
+        if (ptr && len >= numCh * sizeof(float)) {
+            size_t frames = len / (numCh * sizeof(float));
+            const float* fptr = reinterpret_cast<const float*>(ptr);
+            if ((totalFrames + frames) * outChannels > kMaxMediaSamplesTotal) {
+                frames = 0;
+                hitCap = true;
+            }
+            // No reserve(size + frames) per sample: it allocates exactly that, so every sample copied the
+            // whole channel again. push_back grows geometrically.
+            for (size_t f = 0; f < frames; f++) {
+                const size_t base = f * numCh;
+                for (unsigned int c = 0; c < outChannels; c++) {
+                    float v = fptr[base + c];
+                    chans[c].push_back(std::isfinite(v) ? v : 0.0f);
+                }
+            }
+            totalFrames += frames;
+        }
+        buf->Unlock();  // locked whatever it held
+        buf->Release();
         sample->Release();
         if (hitCap) break;
     }
@@ -609,16 +620,26 @@ bool encodeFloatWavFile(const fs::path& p,
         return false;
     }
 
-    std::error_code ec;
-    fs::create_directories(p.parent_path(), ec);
-    const fs::path tmp = stagingPathFor(p);
-
     // Written here, not with dr_wav: its header gets its sizes when the file closes, and that can fail
     // unseen. The frame count is known, so the header is final from the start, and every write and the
     // close report failure.
     const uint16_t numChannels = static_cast<uint16_t>(channels.size());
-    const uint32_t rate = static_cast<uint32_t>(sampleRate > 0 ? sampleRate : 48000.0);
     const uint32_t blockAlign = numChannels * sizeof(float);
+    // 0 or less is a rate that wasn't given. The header holds whole Hz, and their bytes per second in 32 bits.
+    const double wanted = (sampleRate > 0 || std::isnan(sampleRate)) ? sampleRate : 48000.0;
+    if (!(wanted >= 1.0 && std::round(wanted) <= double(UINT32_MAX / blockAlign))) {
+        err = "invalid sample rate";
+        return false;
+    }
+    const uint32_t rate = static_cast<uint32_t>(std::llround(wanted));
+
+    // Taken before the staged file exists, so running out of memory here leaves nothing behind
+    std::vector<float> inter;  // a piece at a time, not a second copy of all of it
+    inter.reserve(size_t(std::min<uint32_t>(65536, frames)) * numChannels);
+
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    const fs::path tmp = stagingPathFor(p);
     const uint32_t dataBytes = frames * blockAlign;  // at most 256 MB, see the limit above
     uint8_t header[44];
     const auto put16 = [&](size_t at, uint16_t v) { header[at] = uint8_t(v); header[at + 1] = uint8_t(v >> 8); };
@@ -644,10 +665,9 @@ bool encodeFloatWavFile(const fs::path& p,
             return false;
         }
         f.write(reinterpret_cast<const char*>(header), sizeof header);
-        std::vector<float> inter;  // a piece at a time, not a second copy of all of it
         for (uint32_t start = 0; f && start < frames; start += 65536) {
             const uint32_t n = std::min<uint32_t>(65536, frames - start);
-            inter.assign(size_t(n) * numChannels, 0.0f);
+            inter.assign(size_t(n) * numChannels, 0.0f);  // within what was reserved: no allocation
             for (size_t c = 0; c < numChannels; c++) {
                 const auto& ch = channels[c];
                 for (uint32_t i = 0; i < n && start + i < ch.size(); i++) inter[size_t(i) * numChannels + c] = ch[start + i];

@@ -84,6 +84,10 @@ import { AgentComposer } from "../AgentComposer";
 import { ReplacePatchDialog } from "../ReplacePatchDialog";
 import { openStudioContextMenu } from "../StudioContextMenu";
 
+/** The controls that do something with Space when they have focus. */
+const SPACE_TAKERS =
+  "button, a[href], summary, [role='button'], [role='tab'], [role='radio'], [role='checkbox'], [role='switch'], [role='slider'], [role='spinbutton'], [role='menuitem'], [role='option']";
+
 const EMPTY_SECTION_FALLBACK: CanvasSection = {
   id: "__empty__",
   name: "Empty",
@@ -356,13 +360,8 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
   const isSectionLive = doc.playing && (doc.playMode === "section" || clock.sectionIdx === activeSecIndex);
 
   // Keyboard shortcuts: Space toggles Play/Pause, Esc cancels draft, Delete removes selected wire
-  const focusedByKey = useRef(false); // :focus-visible can't tell: any key press turns it on
   useEffect(() => {
-    const onPointer = () => {
-      focusedByKey.current = false;
-    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Tab") focusedByKey.current = true;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (
@@ -375,14 +374,16 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
         return;
       }
       if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        // A control reached with Tab takes Space itself. One that was clicked doesn't: Space plays.
-        if (focusedByKey.current && target?.matches("button, [role='button'], [role='tab'], [role='radio']")) return;
+        // A focused control takes Space itself, clicked or reached with Tab. Elsewhere Space plays.
+        if (target?.closest(SPACE_TAKERS)) return;
         e.preventDefault();
         e.stopPropagation();
         setCanvasPlaying(!doc.playing);
         return;
       }
       if (e.key === "Escape") {
+        // A drag in progress ends here, or its release would still make the cable or the splice.
+        cancelDragRef.current();
         setWireDraft(null);
         setSelectedWireId(null);
         setSpliceTarget(null);
@@ -394,11 +395,7 @@ export function SoundCanvas({ patchTitle, onOpenAgentTab }: SoundCanvasProps) {
       }
     };
     window.addEventListener("keydown", onKey, true);
-    window.addEventListener("pointerdown", onPointer, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("pointerdown", onPointer, true);
-    };
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [selectedWireId, activeSec.id, doc.playing]);
 
   const clientToWorld = (clientX: number, clientY: number) => {

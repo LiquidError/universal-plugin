@@ -26,9 +26,33 @@ bool AISession::isGeminiModel(const std::string& model) {
     return model.rfind("gemini-", 0) == 0;
 }
 
-// Key files are read, moved to DPAPI, saved and deleted one at a time: a move from the old plain-text file
-// that read the old key could otherwise put it back over a key saved meanwhile.
+// Key files are read, moved to DPAPI, saved and deleted one at a time, by every DAW of this user (they share
+// the files): a move from the old plain-text file that read the old key could otherwise put it back over a
+// key saved meanwhile. The std::mutex orders this process's threads, the named one the processes.
 static std::mutex gKeyFileMu;
+
+class KeyFileLock {
+public:
+    KeyFileLock() : threads_(gKeyFileMu) {
+        named_ = CreateMutexW(nullptr, FALSE, L"Local\\UniversalPlugin.apiKeyFiles");
+        if (named_) {
+            // Abandoned = a DAW quit holding it: ours now. After 5 s (a process hung holding it) it goes on unlocked.
+            const DWORD w = WaitForSingleObject(named_, 5000);
+            held_ = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
+        }
+    }
+    ~KeyFileLock() {
+        if (held_) ReleaseMutex(named_);
+        if (named_) CloseHandle(named_);
+    }
+    KeyFileLock(const KeyFileLock&) = delete;
+    KeyFileLock& operator=(const KeyFileLock&) = delete;
+
+private:
+    std::lock_guard<std::mutex> threads_;
+    HANDLE named_ = nullptr;
+    bool held_ = false;
+};
 
 // The levels Classic offers, as on macOS. Above high the thinking budgets stay at high's: max_tokens is 16384.
 static bool isEffortLevel(const std::string& e) {
@@ -43,7 +67,7 @@ static void scrubString(std::string& s) {
 }
 
 std::string AISession::loadApiKey(bool gemini) {
-    std::lock_guard<std::mutex> lk(gKeyFileMu);
+    KeyFileLock lk;
     fs::path dir = localAppDataDir();
     if (dir.empty()) return {};
     fs::path p = dir / (gemini ? "gemini-api-key" : "anthropic-api-key");
@@ -90,7 +114,7 @@ bool AISession::storeApiKey(const std::string& rawKey, const std::string& active
     scrubString(key);
     if (!encOk) return false;
 
-    std::lock_guard<std::mutex> lk(gKeyFileMu);
+    KeyFileLock lk;
     return FileSyncWin::writeTextFile(dir / (gemini ? "gemini-api-key" : "anthropic-api-key"), enc);
 }
 
@@ -98,7 +122,7 @@ bool AISession::deleteApiKey(bool gemini) {
     fs::path dir = localAppDataDir();
     if (dir.empty()) return false;
     fs::path p = dir / (gemini ? "gemini-api-key" : "anthropic-api-key");
-    std::lock_guard<std::mutex> lk(gKeyFileMu);
+    KeyFileLock lk;
     std::error_code ec;
     return fs::remove(p, ec) || !fs::exists(p, ec);
 }
@@ -646,6 +670,12 @@ json AISession::claudeRequestOptions(const std::string& model, const std::string
     return opts;
 }
 
+bool AISession::refusesEffort(const HttpSSEResult& http) {
+    // Stop or a broken stream leaves the status and part of the body, with transportError set
+    return !http.ok && http.statusCode == 400 && http.transportError.empty() &&
+           (http.errorBody.find("output_config") != std::string::npos || http.errorBody.find("effort") != std::string::npos);
+}
+
 json AISession::geminiThinkingConfig(const std::string& effort, bool showThinking) {
     json cfg = {{"thinkingBudget", effort == "low" ? 2048 : effort == "medium" ? 6144 : 10240}};
     if (showThinking) cfg["includeThoughts"] = true;
@@ -684,8 +714,15 @@ bool AISession::runClaudeRound(
         {"tools", toolSchemasAnthropic()},
         {"messages", reqMessages}
     };
-    const bool withEffort = !effortRefused_.load();
-    for (auto& [field, value] : claudeRequestOptions(model, effort, showThinking, withEffort).items()) req[field] = value;
+    const std::string effortKey = model + ' ' + effort;
+    bool withEffort;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        withEffort = effortRefusedFor_.count(effortKey) == 0;
+    }
+    // Named: a range-for keeps only the items() view of a temporary alive, not the object it views
+    const json options = claudeRequestOptions(model, effort, showThinking, withEffort);
+    for (const auto& [field, value] : options.items()) req[field] = value;
 
     std::vector<std::wstring> headers = {
         L"Content-Type: application/json",
@@ -767,9 +804,11 @@ bool AISession::runClaudeRound(
         });
 
     // An API that doesn't take effort answers 400 before streaming anything: say so once, send again without it.
-    if (!http.ok && outError.empty() && http.statusCode == 400 && withEffort &&
-        (http.errorBody.find("output_config") != std::string::npos || http.errorBody.find("effort") != std::string::npos)) {
-        effortRefused_.store(true);
+    if (withEffort && outError.empty() && refusesEffort(http)) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            effortRefusedFor_.insert(effortKey);
+        }
         if (host_.emitEvent) host_.emitEvent({{"ev", "retry"}, {"attempt", 1}, {"delay", 0}, {"note", "the API rejected `output_config`; sending again without it"}});
         return runClaudeRound(apiKey, model, effort, showThinking, round, outBlocks, outStopReason, outError, outNeedsKey);
     }

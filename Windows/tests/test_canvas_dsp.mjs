@@ -967,6 +967,7 @@ const isSteps = (x, want) => {
   const agreed = bridge.replacePatch("canvas");
   window.__replaceAccepted();
   check((await agreed) === true && now().code === "canvas", "edits/an-accepted-replacement-answers-yes");
+  check(!now().replacePending, "edits/an-accepted-replacement-lets-typing-back-in");
   window.__setCode("mine", false, null);
   bridge.replacePatch("first canvas");
   bridge.replacePatch("second canvas");
@@ -988,6 +989,22 @@ const isSteps = (x, want) => {
   check(now().code === "by the agent" && !now().codeDirty, "edits/the-agent's-patch-is-saved");
   window.__setCode("saved", false, "");
   check(now().code === "" && now().codeDirty, "edits/deleting-everything-is-an-edit");
+  // Typed while native hasn't answered yet: a refusal would go back to the patch native holds and lose it.
+  window.__setCode("mine", false, null);
+  const pending = bridge.replacePatch("canvas");
+  const heard = sent.length;
+  bridge.setLocalCode("canvas, typed into");
+  check(bridge.useStudioState().replacePending && now().code === "canvas" && sent.length === heard, "edits/nothing-is-typed-while-a-replacement-waits", `code=${now().code}`);
+  window.__replaceRefused();
+  await pending;
+  check(!bridge.useStudioState().replacePending && now().code === "mine", "edits/the-answer-lets-typing-in-again");
+  bridge.setLocalCode("mine, typed");
+  check(now().code === "mine, typed" && last().base === "mine", "edits/typing-after-the-answer-works");
+  window.__setCode("mine", false, null);
+  const loadWaits = bridge.keepPatchThenLoad({ type: "linkPatch", name: "A.js" });
+  check(!bridge.useStudioState().replacePending, "edits/a-load-by-name-doesn't-stop-typing");
+  window.__replaceAccepted();
+  await loadWaits;
 
   window.__setLibraryCode("lib", false, null);
   bridge.setLocalLibraryCode("lib typed");
@@ -1014,6 +1031,22 @@ const isSteps = (x, want) => {
   ] }));
   check(steps().map((s) => s.status).join() === "done,error,error", "chat/history-keeps-what-failed", steps().map((s) => s.status).join());
   check(/line 3 is broken/.test(steps()[1]?.detail ?? ""), "chat/history-keeps-why", `detail=${steps()[1]?.detail}`);
+  // Opened during a round: its tools have no results yet because they are still running.
+  const round = [
+    { role: "user", content: "earlier" },
+    { role: "assistant", content: [{ type: "tool_use", id: "old", name: "write_patch", input: {} }] },
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool_use", id: "d", name: "write_patch", input: {} }, { type: "tool_use", id: "e", name: "write_patch", input: {} }] },
+  ];
+  window.__chat(JSON.stringify({ ev: "state", busy: true }));
+  window.__chat(JSON.stringify({ ev: "history", messages: round }));
+  check(steps().map((s) => s.status).join() === "error,running,running", "chat/a-round-in-progress-is-still-running", steps().map((s) => s.status).join());
+  window.__chat(JSON.stringify({ ev: "toolDone", id: "d", ok: true }));
+  window.__chat(JSON.stringify({ ev: "toolDone", id: "e", ok: false, status: "nope" }));
+  const msgs = () => bridge.useStudioState().chat.messages;
+  check(steps().map((s) => s.status).join() === "error,done,error" && msgs().length === 4, "chat/its-results-reach-the-restored-steps", `${steps().map((s) => s.status).join()} in ${msgs().length} messages`);
+  window.__chat(JSON.stringify({ ev: "turnEnd", stopReason: "end_turn" }));
+  check(!msgs().some((m) => m.streaming), "chat/the-restored-round-ends-with-the-turn");
 }
 
 console.log(`test_canvas_dsp: ${pass} passed, ${fail} failed`);

@@ -52,13 +52,18 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
     }
     sendMidi(0x90, midi, velocity);
   };
-  const triggerNow = useRef(triggerOn);
-  triggerNow.current = triggerOn;
+  // A note held by a key, a pointer and Enter at once sounds once, and until the last lets go.
+  const hold = (by: string | number, midi: number, velocity: number) => {
+    const sounding = !latchNow.current && [...held.current.values()].includes(midi);
+    held.current.set(by, midi);
+    if (!sounding) triggerOn(midi, velocity);
+  };
+  const holdNow = useRef(hold);
+  holdNow.current = hold;
 
   const press = (e: React.PointerEvent<HTMLElement>, midi: number, velocity: number) => {
     e.currentTarget.setPointerCapture(e.pointerId);
-    held.current.set(e.pointerId, midi);
-    triggerOn(midi, velocity);
+    hold(e.pointerId, midi, velocity);
   };
   // Enter or Space plays the focused pad or key while it is held.
   const pressKey = (e: React.KeyboardEvent<HTMLElement>, midi: number, velocity: number) => {
@@ -66,8 +71,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
     e.preventDefault();
     const k = e.key.toLowerCase();
     if (e.repeat || held.current.has(k)) return;
-    held.current.set(k, midi);
-    triggerOn(midi, velocity);
+    hold(k, midi, velocity);
   };
 
   useEffect(() => {
@@ -75,7 +79,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
       const midi = held.current.get(by);
       if (midi === undefined) return;
       held.current.delete(by);
-      if (!latchNow.current) sendMidi(0x80, midi, 0);
+      if (!latchNow.current && ![...held.current.values()].includes(midi)) sendMidi(0x80, midi, 0);
     };
     // The release never arrives once another view or another window has taken over.
     const releaseAll = () => [...held.current.keys()].forEach(release);
@@ -107,10 +111,7 @@ export function PlaySurface({ octave, latch, activeNotes }: PlaySurfaceProps) {
       const k = e.key.toLowerCase();
       if (k in QWERTY_OFFSETS) {
         const midi = baseMidi + QWERTY_OFFSETS[k];
-        if (!held.current.has(k)) {
-          held.current.set(k, midi);
-          triggerNow.current(midi, 102);
-        }
+        if (!held.current.has(k)) holdNow.current(k, midi, 102);
       }
     };
 
