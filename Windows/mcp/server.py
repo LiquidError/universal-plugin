@@ -196,7 +196,7 @@ TOOLS = [
     },
     {
         "name": "set_patch",
-        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace the entire JavaScript patch code in a running Universal Plug-In instance, update the editor, compile in the V8 audio engine, and return the compile result (including any syntax/runtime error, declared params, and logs). `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true`: a newer save replaced it before it compiled, so it never ran. `unknown: true`: it compiled, but its result is no longer kept (`currentStatus` is the newest compile's). Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -210,7 +210,7 @@ TOOLS = [
     },
     {
         "name": "edit_patch",
-        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then.",
+        "description": "Make a targeted search-and-replace edit in the current patch JS code, compile immediately, and return the compile status and any errors. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true`: a newer save replaced it before it compiled, so it never ran. `unknown: true`: it compiled, but its result is no longer kept (`currentStatus` is the newest compile's).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -223,7 +223,7 @@ TOOLS = [
     },
     {
         "name": "set_library",
-        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. Refused while the user has unsaved edits you haven't read with get_state.",
+        "description": "Replace library.js of the instance's current editable library and restart the audio context. `pending: true` means it is saved but not compiled yet (`engineAlive` says whether audio runs): the compile result is unknown until the engine has compiled it, and get_state shows the previous version's status until then. `superseded: true`: a newer save replaced it before it compiled, so it never ran. `unknown: true`: it compiled, but its result is no longer kept (`currentStatus` is the newest compile's). Refused while the user has unsaved edits you haven't read with get_state.",
         "inputSchema": {
             "type": "object",
             "properties": {

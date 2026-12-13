@@ -800,6 +800,24 @@ json UPVst3Plugin::waitForCompileResult(int waitMs, bool forLibrary, uint64_t be
             isErr = e;
             libErr = lib;
             replaced = (r == JSE_COMPILE_REPLACED);
+        } else if (r == JSE_COMPILE_FORGOTTEN) {
+            // Done, but the engine no longer keeps its result (8 newer blocks have taken requests since):
+            // the live status is a later compile's, so it's given as that, not as this save's.
+            return {
+                {"ok", true},
+                {"unknown", true},
+                {"engineAlive", secondsSinceLastRender() < 0.5},
+                {"status", "Saved and compiled, but newer saves have compiled since and this one's own result is no "
+                           "longer kept. The newest compile says: " + status +
+                           (libErr.empty() ? std::string() : " Library: " + libErr)},
+                {"isError", false},
+                {"libraryError", ""},
+                {"currentStatus", status},
+                {"currentIsError", isErr},
+                {"currentLibraryError", libErr},
+                {"params", paramDeclsArray()},
+                {"logs", recentLogs()}
+            };
         }
     }
     bool ok = forLibrary ? libErr.empty() : !isErr;
