@@ -54,6 +54,10 @@ The app is signed with Ink & Switch's Developer ID and notarized by Apple, so ma
 
 [docs/development.md](docs/development.md) has more on building, testing and releasing.
 
+### Windows
+
+Tony Alfredsson maintains an unofficial Windows port, a VST3 plug-in with a visual canvas of his own: [LiquidError/universal-plugin](https://github.com/LiquidError/universal-plugin). It isn't tested or supported here, so please report Windows problems on that repository.
+
 ## Where to find it
 
 The plug-in comes as three Audio Units that share the same code. Whether one is an instrument or an effect is entirely up to the JavaScript. The three differ in what the host sends them.
