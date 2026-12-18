@@ -72,6 +72,11 @@
     begin() {
       this.compileCount++; paramCount = 0; paramHandles.length = 0; probeCount = 0; this.signals.length = 0; this.midiTransforms.length = 0;
       prevParams = thisParams; thisParams = new Map();   // handles by name: see param()
+      // The library's Signal.collect() target. A compile stopped by the time limit inside it (a
+      // Voice's constructor) runs no finally, so the next compile's top-level signals would go
+      // into that list, never swept. (Found by name, so it works with any version of the library.
+      // The try: a library that threw before its declaration leaves the name uninitialized.)
+      try { if (typeof signalCollector !== 'undefined') signalCollector = null; } catch (e) {}
     },
 
     // The user's hooks, as found by the wrapper. Returns what the engine calls:

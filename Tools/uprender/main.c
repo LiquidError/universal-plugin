@@ -29,7 +29,8 @@
 //                                                     media.files lists the directory
 //
 //  Exit codes: 0 ok, 1 engine error (compile/init/process exception), 2 an
-//  --expect-rms check failed, 3 bad arguments / file not found.
+//  --expect-* check failed (even after an engine error, so a test expecting the
+//  error still checks its sound), 3 bad arguments / file not found.
 //
 //  Note: JavaScriptCore JITs only in a process with the allow-jit entitlement;
 //  tests/run.sh ad-hoc signs this binary with one so it runs at the plug-in's
@@ -473,7 +474,8 @@ int main(int argc, char **argv) {
     for (uint32_t s = 0; s < nFwSwaps; s++) free(fwSwaps[s].source);
     JSEngineDestroy(e);
 
-    if (sawError) return 1;
+    // A failed check wins over a reported error: a test that expects the error still checks the rest.
     if (expectFailed || declFailed) return 2;
+    if (sawError) return 1;
     return 0;
 }
